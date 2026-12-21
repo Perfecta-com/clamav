@@ -179,6 +179,17 @@ Example
 # Default: 100M
 #StreamMaxLength 25M
 
+# Run a dedicated INSTREAM literal scanner on 64-bit Linux or macOS.
+# Set DatabaseDirectory to one local target-0, any-offset, fixed-byte .ndb.
+# Choose raw for regular-file bytes or zip for stored/deflated ZIP/ZIP64 members.
+# The default daemon mode applies when this setting is absent.
+#LargeInstreamMode raw
+# With LargeInstreamMode, set StreamMaxLength and MaxScanSize up to 50G.
+# Reserve enough TemporaryDirectory space for one anonymous upload spool.
+# Total wall-clock upload timeout in seconds (separate from ReadTimeout and MaxScanTime).
+#LargeInstreamTimeout 900
+
+
 # Limit port range.
 # Default: 1024
 #StreamMinPort 30000

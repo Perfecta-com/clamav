@@ -239,7 +239,7 @@ static int send_stream_fd_common(int sockd, int fd, const char *display_filename
 {
     uint32_t buf[BUFSIZ / sizeof(uint32_t)];
     int len;
-    unsigned long int todo = optget(clamdopts, "StreamMaxLength")->numarg;
+    uint64_t todo = (uint64_t)optget(clamdopts, "StreamMaxLength")->numarg;
     const char zINSTREAM[] = "zINSTREAM";
     STATBUF sb;
 
@@ -247,6 +247,8 @@ static int send_stream_fd_common(int sockd, int fd, const char *display_filename
         return 0;
     }
 
+    /* A large literal verdict must describe the complete input. */
+    reject_over_limit = reject_over_limit || optget(clamdopts, "LargeInstreamMode")->strarg != NULL;
     if (reject_over_limit &&
         (0 == FSTAT(fd, &sb)) &&
         S_ISREG(sb.st_mode) &&
@@ -296,8 +298,7 @@ static int send_stream_fd_common(int sockd, int fd, const char *display_filename
         return reject_over_limit ? -1 : 0;
     }
     *buf = 0;
-    sendln(sockd, (const char *)buf, 4);
-    return 1;
+    return sendln(sockd, (const char *)buf, 4) ? -1 : 1;
 }
 
 int send_stream_fd(int sockd, int fd, const char *display_filename, struct optstruct *clamdopts)

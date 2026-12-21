@@ -189,6 +189,16 @@ Maximum length the queue of pending connections may grow to.
 .br
 Default: 200
 .TP
+\fBLargeInstreamMode raw|zip\fR
+On 64-bit Linux and macOS, run a dedicated INSTREAM literal scanner using a single local target-0, any-offset, fixed-byte .ndb file specified by \fBDatabaseDirectory\fR. Use raw for file bytes or zip for stored or deflated ZIP/ZIP64 member bytes. The daemon accepts one upload at a time, spooled to an anonymous file in \fBTemporaryDirectory\fR and closed before a complete reply. Set \fBStreamMaxLength\fR and \fBMaxScanSize\fR up to 50G. MaxScanSize counts expanded member bytes in zip mode. Run \fBclamdscan --stream\fR with the same configuration. Restart the dedicated daemon to replace the database.
+.br
+Default: unset
+.TP
+\fBLargeInstreamTimeout NUMBER\fR
+Total upload timeout in seconds with LargeInstreamMode enabled. ReadTimeout also bounds idle time between reads. MaxScanTime controls the subsequent scan.
+.br
+Default: 900
+.TP
 \fBStreamMaxLength SIZE\fR
 Close the STREAM session when the data size limit is exceeded.
 .br

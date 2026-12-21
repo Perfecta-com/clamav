@@ -101,10 +101,13 @@ typedef struct client_conn_tag {
     char term;
     threadpool_t *thrpool;
     int id;
-    long quota;
+    uint64_t quota;
     jobgroup_t *group;
     enum mode mode;
 } client_conn_t;
+
+#define CLAMD_LARGE_INSTREAM_MAX (UINT64_C(50) * 1024 * 1024 * 1024)
+cl_error_t clamd_close_large_instream(int fd);
 
 int command(client_conn_t *conn, int *virus);
 enum commands parse_command(const char *cmd, const char **argument, int oldstyle);

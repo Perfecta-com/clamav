@@ -74,6 +74,7 @@
 #include "clamd_others.h"
 #include "shared.h"
 #include "scanner.h"
+#include "session.h"
 
 #ifdef _WIN32
 #include "service.h"
@@ -250,6 +251,29 @@ int main(int argc, char **argv)
         print_version(optget(opts, "DatabaseDirectory")->strarg);
         optfree(opts);
         return 0;
+    }
+
+    if (optget(opts, "LargeInstreamMode")->strarg) {
+        const char *mode = optget(opts, "LargeInstreamMode")->strarg;
+        const long long stream_limit = optget(opts, "StreamMaxLength")->numarg;
+#if defined(C_LINUX) || defined(C_DARWIN)
+        if (sizeof(size_t) < 8 || sizeof(off_t) < 8 ||
+            (strcmp(mode, "raw") && strcmp(mode, "zip")) ||
+            stream_limit <= 0 || (uint64_t)stream_limit > CLAMD_LARGE_INSTREAM_MAX ||
+            optget(opts, "LargeInstreamTimeout")->numarg <= 0 ||
+            optget(opts, "OfficialDatabaseOnly")->enabled ||
+            optget(opts, "fail-if-cvd-older-than")->enabled) {
+            mprintf(LOGG_ERROR, "Invalid LargeInstreamMode configuration. Use raw or zip, a positive upload timeout, one local .ndb, and StreamMaxLength up to 50 GiB.\n");
+            optfree(opts);
+            return 1;
+        }
+#else
+        UNUSEDPARAM(mode);
+        UNUSEDPARAM(stream_limit);
+        mprintf(LOGG_ERROR, "LargeInstreamMode requires 64-bit Linux or macOS.\n");
+        optfree(opts);
+        return 1;
+#endif
     }
 
     /* initialize logger */
@@ -715,13 +739,18 @@ int main(int argc, char **argv)
             logg(LOGG_INFO_NF, "FIPS crypto hash limits enabled.\n");
         }
 
+        if (optget(opts, "LargeInstreamMode")->strarg) {
+            dboptions = CL_DB_RAW_LITERAL;
+            logg(LOGG_INFO_NF, "Dedicated INSTREAM literal profile enabled. Restart to update its local database.\n");
+        }
+
         if ((ret = cl_load(dbdir, engine, &sigs, dboptions))) {
             logg(LOGG_ERROR, "%s\n", cl_strerror(ret));
             ret = 1;
             break;
         }
 
-        if ((ret = statinidir(dbdir))) {
+        if (!(dboptions & CL_DB_RAW_LITERAL) && (ret = statinidir(dbdir))) {
             logg(LOGG_ERROR, "%s\n", cl_strerror(ret));
             ret = 1;
             break;

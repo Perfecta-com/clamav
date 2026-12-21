@@ -333,6 +333,8 @@ const struct clam_option __clam_options[] = {
 
     {"MaxConnectionQueueLength", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 200, NULL, 0, OPT_CLAMD, "Maximum length the queue of pending connections may grow to.", "30"},
 
+    {"LargeInstreamMode", NULL, 0, CLOPT_TYPE_STRING, NULL, 0, NULL, 0, OPT_CLAMD, "Dedicated large INSTREAM scanning of raw bytes (raw) or ZIP/ZIP64 members (zip) with one local literal .ndb file.", "raw"},
+    {"LargeInstreamTimeout", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 900, NULL, 0, OPT_CLAMD, "Total upload timeout in seconds for LargeInstreamMode.", "900"},
     {"StreamMaxLength", NULL, 0, CLOPT_TYPE_SIZE, MATCH_SIZE, CLI_DEFAULT_MAXFILESIZE, NULL, 0, OPT_CLAMD, "Close the STREAM session when the data size limit is exceeded.\nThe value should match your MTA's limit for the maximum attachment size.", "100M"},
 
     {"StreamMinPort", NULL, 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, 1024, NULL, 0, OPT_CLAMD, "The STREAM command uses an FTP-like protocol.\nThis option sets the lower boundary for the port range.", "1024"},

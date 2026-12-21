@@ -183,6 +183,83 @@ int conn_reply_errno(const client_conn_t *conn, const char *path,
     return conn_reply(conn, path, msg, err);
 }
 
+/* An opted-in daemon reserves one spool until its anonymous descriptor closes. */
+static pthread_mutex_t large_instream_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool large_instream_busy;
+
+static bool reserve_large_instream(void)
+{
+    bool available;
+    pthread_mutex_lock(&large_instream_mutex);
+    available = !large_instream_busy;
+    if (available)
+        large_instream_busy = true;
+    pthread_mutex_unlock(&large_instream_mutex);
+    return available;
+}
+
+cl_error_t clamd_close_large_instream(int fd)
+{
+    cl_error_t ret = CL_SUCCESS;
+    if (fd >= 0) {
+        if (ftruncate(fd, 0) != 0)
+            ret = CL_EWRITE;
+        if (close(fd) != 0)
+            ret = CL_EWRITE;
+    }
+    pthread_mutex_lock(&large_instream_mutex);
+    large_instream_busy = false;
+    pthread_mutex_unlock(&large_instream_mutex);
+    if (ret != CL_SUCCESS)
+        logg(LOGG_ERROR, "INSTREAM: Unable to release the spool cleanly.\n");
+    return ret;
+}
+
+static int scan_large_instream(client_conn_t *conn, int *virus)
+{
+    struct cl_scan_options options = {0};
+    const char *mode = optget(conn->opts, "LargeInstreamMode")->strarg;
+    const uint64_t max_size = (uint64_t)optget(conn->opts, "StreamMaxLength")->numarg;
+    const uint64_t received = max_size - conn->quota;
+    const char *alert = NULL;
+    cl_verdict_t verdict = CL_VERDICT_NOTHING_FOUND;
+    struct cb_context callback = {0};
+    uint64_t scanned = 0;
+    STATBUF statbuf;
+    cl_error_t ret;
+
+    options.general = strcmp(mode, "zip") ? CL_SCAN_GENERAL_RAW_LITERAL : CL_SCAN_GENERAL_RAW_ZIP;
+    callback.filename = "stream";
+    if (conn->quota > max_size || FSTAT(conn->scanfd, &statbuf) != 0 ||
+        !S_ISREG(statbuf.st_mode) || statbuf.st_size < 0 || (uint64_t)statbuf.st_size != received) {
+        ret = CL_EREAD;
+    } else {
+        ret = cl_scandesc_ex(conn->scanfd, NULL, &verdict, &alert, &scanned, conn->engine,
+                            &options, &callback, NULL, NULL, NULL, NULL, NULL);
+    }
+
+    /* Release the spool before sending any complete verdict. */
+    if (clamd_close_large_instream(conn->scanfd) != CL_SUCCESS)
+        ret = CL_EWRITE;
+    conn->scanfd = -1;
+
+    if (thrmgr_group_need_terminate(conn->group))
+        return 1;
+    if (ret != CL_SUCCESS) {
+        logg(LOGG_INFO, "INSTREAM %s literal scan incomplete: %s\n", mode, cl_strerror(ret));
+        conn_reply(conn, "stream", cl_strerror(ret), "ERROR");
+        return 1;
+    }
+
+    logg(LOGG_INFO, "INSTREAM %s literal scan complete: received " STDu64 ", scanned " STDu64 " bytes\n",
+         mode, received, scanned);
+    if (verdict == CL_VERDICT_STRONG_INDICATOR) {
+        *virus = 1;
+        return conn_reply_virus(conn, "stream", alert) == -1 ? 1 : 0;
+    }
+    return conn_reply_single(conn, "stream", "OK") == -1 ? 1 : 0;
+}
+
 /* returns
  *  -1 on fatal error (shutdown)
  *  0 on ok
@@ -209,8 +286,13 @@ int command(client_conn_t *conn, int *virus)
 
     if (thrmgr_group_need_terminate(conn->group)) {
         logg(LOGG_DEBUG_NV, "Client disconnected while command was active\n");
-        if (conn->scanfd != -1)
-            close(conn->scanfd);
+        if (conn->scanfd != -1) {
+            if (conn->cmdtype == COMMAND_INSTREAMSCAN && optget(opts, "LargeInstreamMode")->strarg)
+                clamd_close_large_instream(conn->scanfd);
+            else
+                close(conn->scanfd);
+            conn->scanfd = -1;
+        }
         return 1;
     }
     thrmgr_setactiveengine(engine);
@@ -338,6 +420,8 @@ int command(client_conn_t *conn, int *virus)
             return 0;
         case COMMAND_INSTREAMSCAN:
             thrmgr_setactivetask(NULL, "INSTREAM");
+            if (optget(opts, "LargeInstreamMode")->strarg)
+                return scan_large_instream(conn, virus);
             ret = scanfd(conn, NULL, engine, &options, opts, desc, 1);
             if (ret == CL_VIRUS) {
                 *virus = 1;
@@ -475,6 +559,9 @@ static int dispatch_command(client_conn_t *conn, enum commands cmd, const char *
         ret = -2;
     }
     if (ret) {
+        if (cmd == COMMAND_INSTREAMSCAN && dup_conn->scanfd != -1 &&
+            optget(conn->opts, "LargeInstreamMode")->strarg)
+            clamd_close_large_instream(dup_conn->scanfd);
         cl_engine_free(dup_conn->engine);
         free(dup_conn);
     }
@@ -569,7 +656,8 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
             }
             return 1;
         case COMMAND_RELOAD:
-            if (optget(conn->opts, "EnableReloadCommand")->enabled) {
+            if (optget(conn->opts, "EnableReloadCommand")->enabled &&
+                !optget(conn->opts, "LargeInstreamMode")->strarg) {
                 pthread_mutex_lock(&reload_mutex);
                 reload = 1;
                 pthread_mutex_unlock(&reload_mutex);
@@ -580,7 +668,8 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
             }
             return 1;
         case COMMAND_SELFCHECK:
-            if (optget(conn->opts, "EnableSelfCheckCommand")->enabled) {
+            if (optget(conn->opts, "EnableSelfCheckCommand")->enabled &&
+                !optget(conn->opts, "LargeInstreamMode")->strarg) {
                 int reload_flag;
                 int db_reload_needed;
                 pthread_mutex_lock(&reload_mutex);
@@ -636,11 +725,36 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
             return 1;
         }
         case COMMAND_INSTREAM: {
-            int rc = cli_gentempfd(optget(conn->opts, "TemporaryDirectory")->strarg, &conn->filename, &conn->scanfd);
-            if (rc != CL_SUCCESS) {
+            const bool large = optget(conn->opts, "LargeInstreamMode")->strarg != NULL;
+            int rc;
+            if (large && conn->scanfd != -1) {
+                close(conn->scanfd);
+                conn->scanfd = -1;
+                conn_reply_error(conn, "INSTREAM does not accept a passed descriptor.");
                 return 1;
             }
-            conn->quota = optget(conn->opts, "StreamMaxLength")->numarg;
+            if (large && !reserve_large_instream()) {
+                conn_reply_error(conn, "Large INSTREAM is busy.");
+                return 1;
+            }
+            rc = cli_gentempfd(optget(conn->opts, "TemporaryDirectory")->strarg, &conn->filename, &conn->scanfd);
+            if (rc != CL_SUCCESS) {
+                if (large)
+                    clamd_close_large_instream(-1);
+                return 1;
+            }
+            if (large) {
+                rc = cli_unlink(conn->filename);
+                free(conn->filename);
+                conn->filename = NULL;
+                if (rc != CL_SUCCESS) {
+                    clamd_close_large_instream(conn->scanfd);
+                    conn->scanfd = -1;
+                    conn_reply_error(conn, "Could not unlink the INSTREAM spool.");
+                    return 1;
+                }
+            }
+            conn->quota = (uint64_t)optget(conn->opts, "StreamMaxLength")->numarg;
             conn->mode  = MODE_STREAM;
             return 0;
         }
@@ -656,8 +770,13 @@ int execute_or_dispatch_command(client_conn_t *conn, enum commands cmd, const ch
         case COMMAND_CONTSCAN:
         case COMMAND_FILDES:
         case COMMAND_SCAN:
-        case COMMAND_INSTREAMSCAN:
         case COMMAND_ALLMATCHSCAN:
+            if (optget(conn->opts, "LargeInstreamMode")->strarg) {
+                conn_reply_error(conn, "This literal profile accepts scan inputs through INSTREAM.");
+                return 1;
+            }
+            /* fall through */
+        case COMMAND_INSTREAMSCAN:
             return dispatch_command(conn, cmd, argument);
         case COMMAND_IDSESSION:
             conn->group = thrmgr_group_new();

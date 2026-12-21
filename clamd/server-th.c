@@ -774,7 +774,10 @@ static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, s
             /* TODO: this doesn't belong here */
             buf->dumpname = conn->filename;
             buf->dumpfd   = conn->scanfd;
-            logg(LOGG_DEBUG_NV, "Receive thread: INSTREAM: %s fd %u\n", buf->dumpname, buf->dumpfd);
+            if (optget(opts, "LargeInstreamMode")->strarg)
+                buf->stream_deadline = time(NULL) + optget(opts, "LargeInstreamTimeout")->numarg;
+            logg(LOGG_DEBUG_NV, "Receive thread: INSTREAM: %s fd %u\n",
+                 buf->dumpname ? buf->dumpname : "(anonymous)", buf->dumpfd);
         }
         if (conn->mode != MODE_COMMAND) {
             logg(LOGG_DEBUG_NV, "Breaking command loop, mode is no longer MODE_COMMAND\n");
@@ -819,11 +822,19 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
     int rc;
     size_t pos = *ppos;
     size_t cmdlen;
+    time_t now = time(NULL);
 
     logg(LOGG_DEBUG_NV, "mode == MODE_STREAM\n");
     /* we received some data, set readtimeout */
-    time(&buf->timeout_at);
-    buf->timeout_at += readtimeout;
+    buf->timeout_at = now + readtimeout;
+    if (buf->stream_deadline) {
+        if (now >= buf->stream_deadline) {
+            conn_reply_error(conn, "INSTREAM upload timed out.");
+            *error = 1;
+            return -1;
+        }
+        buf->timeout_at = MIN(buf->timeout_at, buf->stream_deadline);
+    }
     while (pos <= buf->off) {
         if (!buf->chunksize) {
             /* read chunksize */
@@ -837,6 +848,8 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                     /* chunksize 0 marks end of stream */
                     conn->scanfd = buf->dumpfd;
                     conn->term   = buf->term;
+                    conn->quota = buf->quota;
+                    buf->stream_deadline = 0;
                     buf->dumpfd  = -1;
                     buf->mode    = buf->group ? MODE_COMMAND : MODE_WAITREPLY;
                     if (buf->mode == MODE_WAITREPLY)
@@ -850,7 +863,13 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                             progexit = 1;
                             pthread_mutex_unlock(&exit_mutex);
                         }
+                        if (conn->scanfd != -1 && optget(opts, "LargeInstreamMode")->strarg) {
+                            clamd_close_large_instream(conn->scanfd);
+                            conn->scanfd = -1;
+                        }
+                        buf->fd = conn->sd;
                         *error = 1;
+                        return -1;
                     } else {
                         memmove(buf->buffer, &buf->buffer[pos], buf->off - pos);
                         buf->off -= pos;
@@ -860,8 +879,8 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                     }
                 }
                 if (buf->chunksize > buf->quota) {
-                    logg(LOGG_WARNING, "INSTREAM: Size limit reached, (requested: %lu, max: %lu)\n",
-                         (unsigned long)buf->chunksize, (unsigned long)buf->quota);
+                    logg(LOGG_WARNING, "INSTREAM: Size limit reached (requested: %u, remaining: " STDu64 ")\n",
+                         buf->chunksize, buf->quota);
                     conn_reply_error(conn, "INSTREAM size limit exceeded.");
                     *error = 1;
                     *ppos  = pos;
@@ -869,7 +888,7 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                 } else {
                     buf->quota -= buf->chunksize;
                 }
-                logg(LOGG_DEBUG_NV, "Quota Remaining: %lu\n", buf->quota);
+                logg(LOGG_DEBUG_NV, "Quota Remaining: " STDu64 "\n", buf->quota);
             } else {
                 /* need more data, so return and wait for some */
                 memmove(buf->buffer, &buf->buffer[pos], buf->off - pos);
@@ -878,7 +897,7 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
                 return -1;
             }
         }
-        if (pos + buf->chunksize < buf->off)
+        if (buf->chunksize < buf->off - pos)
             cmdlen = buf->chunksize;
         else
             cmdlen = buf->off - pos;
@@ -887,6 +906,7 @@ static int handle_stream(client_conn_t *conn, struct fd_buf *buf, const struct o
             conn_reply_error(conn, "Error writing to temporary file");
             logg(LOGG_ERROR, "INSTREAM: Can't write to temporary file.\n");
             *error = 1;
+            return -1;
         }
         logg(LOGG_DEBUG_NV, "Processed %llu bytes of chunkdata, pos %llu\n", (long long unsigned)cmdlen, (long long unsigned)pos);
         pos += cmdlen;
@@ -1401,7 +1421,7 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
         options.general |= CL_SCAN_GENERAL_STORE_EXTRA_HASHES;
     }
 
-    selfchk = optget(opts, "SelfCheck")->numarg;
+    selfchk = (dboptions & CL_DB_RAW_LITERAL) ? 0 : optget(opts, "SelfCheck")->numarg;
     if (!selfchk) {
         logg(LOGG_INFO, "Self checking disabled.\n");
     } else {
@@ -1694,7 +1714,10 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
             }
             if (error) {
                 if (buf->dumpfd != -1) {
-                    close(buf->dumpfd);
+                    if (optget(opts, "LargeInstreamMode")->strarg)
+                        clamd_close_large_instream(buf->dumpfd);
+                    else
+                        close(buf->dumpfd);
                     if (buf->dumpname) {
                         cli_unlink(buf->dumpname);
                         free(buf->dumpname);
@@ -1765,6 +1788,8 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
 
         /* DB reload */
         pthread_mutex_lock(&reload_mutex);
+        if (reload && (dboptions & CL_DB_RAW_LITERAL))
+            reload = 0;
         if (reload) {
             pthread_mutex_unlock(&reload_mutex);
             /* Reload was requested */

@@ -53,8 +53,9 @@ struct fd_buf {
     int id;
     int dumpfd;
     uint32_t chunksize;
-    long quota;
+    uint64_t quota;
     char *dumpname;
+    time_t stream_deadline; /* total timeout for an opt-in upload */
     time_t timeout_at; /* 0 - no timeout */
     jobgroup_t *group;
 };

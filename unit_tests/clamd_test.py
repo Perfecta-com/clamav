@@ -1024,3 +1024,72 @@ class TC(testcase.TestCase):
         expected_results = ['{}: OK'.format(testpath.name) for testpath in testpaths]
         expected_results.append('Infected files: 0')
         self.verify_output(output.out, expected=expected_results)
+
+    @unittest.skipUnless(sys.platform.startswith(('linux', 'darwin')) and sys.maxsize > 2**32,
+                         'Large INSTREAM requires 64-bit Linux or macOS')
+    def test_large_instream_literal(self):
+        marker = b'ClamAV harmless INSTREAM regression marker'
+        database = TC.path_tmp / 'instream-literal.ndb'
+        database.write_text(f'InstreamRegression:0:*:{marker.hex()}\n', encoding='ascii')
+        spool = TC.path_tmp / 'instream-spool'
+        spool.mkdir(exist_ok=True)
+        config = TC.path_tmp / 'clamd-large.conf'
+        config.write_text(
+            f'Foreground yes\nLocalSocket {TC.clamd_socket}\n'
+            f'DatabaseDirectory {database}\nTemporaryDirectory {spool}\n'
+            'LargeInstreamMode raw\nLargeInstreamTimeout 2\n'
+            'StreamMaxLength 128\nMaxScanSize 128\nReadTimeout 10\n',
+            encoding='ascii',
+        )
+        self.start_clamd(clamd_config=config)
+
+        def connect():
+            peer = socket.socket(socket.AF_UNIX)
+            peer.settimeout(10)
+            peer.connect(TC.clamd_socket)
+            return peer
+
+        def reply(peer):
+            output = bytearray()
+            while b'\0' not in output and b'\n' not in output:
+                chunk = peer.recv(1024)
+                if not chunk:
+                    break
+                output.extend(chunk)
+            return bytes(output)
+
+        def scan(data):
+            with connect() as peer:
+                peer.sendall(b'zINSTREAM\0' + len(data).to_bytes(4, 'big') + data + b'\0' * 4)
+                return reply(peer)
+
+        self.assertEqual(scan(b'x' * 128), b'stream: OK\0')
+        self.assertEqual(scan(b'x' * (128 - len(marker)) + marker),
+                         b'stream: InstreamRegression.UNOFFICIAL FOUND\0')
+
+        with connect() as held:
+            held.sendall(b'zINSTREAM\0' + (4).to_bytes(4, 'big') + b'x')
+            # Give the first socket its slot and hold the upload open.
+            time.sleep(0.15)
+            with connect() as second:
+                second.sendall(b'zINSTREAM\0')
+                self.assertIn(b'busy', reply(second))
+            held.shutdown(socket.SHUT_WR)
+            self.assertNotIn(b'OK', reply(held))
+        self.assertEqual(scan(b'x'), b'stream: OK\0')
+
+        with connect() as peer:
+            peer.sendall(b'zINSTREAM\0' + (129).to_bytes(4, 'big'))
+            self.assertIn(b'INSTREAM size limit exceeded', reply(peer))
+
+        with connect() as peer:
+            peer.sendall(b'zINSTREAM\0' + (4).to_bytes(4, 'big') + b'x')
+            self.assertIn(b'TIMED OUT', reply(peer).upper())
+        self.assertEqual(scan(b'x'), b'stream: OK\0')
+
+        oversized = TC.path_tmp / 'instream-over-limit.bin'
+        oversized.write_bytes(b'x' * 129)
+        client = self.execute_command(f'{TC.clamdscan} --stream --config-file={config} {oversized}')
+        self.assertEqual(client.ec, 2, client)
+        self.assertNotIn(': OK', client.out)
+        self.assertEqual(list(spool.iterdir()), [])
