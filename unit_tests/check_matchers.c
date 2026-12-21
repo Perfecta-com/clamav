@@ -692,6 +692,62 @@ START_TEST(test_pcre_scanbuff_allscan)
 }
 END_TEST
 
+START_TEST(test_hash_matcher_exact_size_does_not_narrow_file_length)
+{
+    const uint8_t digest[SHA256_HASH_SIZE] = {0x42};
+    const uint32_t exact_size              = 17;
+    const uint64_t large_size              = (uint64_t)UINT32_MAX + 1 + exact_size;
+    const char *name                       = NULL;
+    char *signature_name                   = CLI_MPOOL_STRDUP(ctx.engine->mempool, "Test.ExactSize");
+    ck_assert_ptr_nonnull(signature_name);
+
+    ck_assert_int_eq(hm_addhash_bin((struct cl_engine *)ctx.engine, HASH_PURPOSE_WHOLE_FILE_DETECT,
+                                  digest, CLI_HASH_SHA2_256, exact_size, signature_name),
+                     CL_SUCCESS);
+    ck_assert(cli_hm_have_size(ctx.engine->hm_hdb, CLI_HASH_SHA2_256, exact_size));
+    ck_assert_int_eq(cli_hm_scan(digest, exact_size, &name, ctx.engine->hm_hdb, CLI_HASH_SHA2_256), CL_VIRUS);
+    ck_assert_str_eq(name, "Test.ExactSize");
+
+    ck_assert(!cli_hm_have_size(ctx.engine->hm_hdb, CLI_HASH_SHA2_256, large_size));
+    ck_assert_int_eq(cli_hm_scan(digest, large_size, NULL, ctx.engine->hm_hdb, CLI_HASH_SHA2_256), CL_CLEAN);
+}
+END_TEST
+
+START_TEST(test_fmap_matcher_counts_overlap_once)
+{
+    struct cli_matcher *root = ctx.engine->root[0];
+    const size_t lengths[]   = {SCANBUFF, SCANBUFF + 1};
+    uint64_t scanned         = 0;
+    unsigned char *buffer    = calloc(SCANBUFF + 1, 1);
+    ck_assert_ptr_nonnull(buffer);
+
+    root->ac_only = 1;
+    ck_assert_int_eq(cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.WindowOverlap", "6162636465666768",
+                                                 0, 0, 0, "*", NULL, 0),
+                     CL_SUCCESS);
+    ck_assert_int_eq(cli_ac_buildtrie(root), CL_SUCCESS);
+    ck_assert_uint_gt(root->maxpatlen, 0);
+    ctx.scanned = &scanned;
+
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        fmap_t *map = fmap_open_memory(buffer, lengths[i], NULL);
+        ck_assert_ptr_nonnull(map);
+        ctx.fmap                                     = map;
+        ctx.recursion_stack[ctx.recursion_level].fmap = map;
+        scanned                                      = 0;
+
+        ck_assert_int_eq(cli_scan_fmap(&ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
+        ck_assert_uint_eq(scanned, lengths[i]);
+
+        fmap_free(map);
+    }
+    ctx.fmap                                     = &thefmap;
+    ctx.recursion_stack[ctx.recursion_level].fmap = &thefmap;
+    free(buffer);
+}
+END_TEST
+
 Suite *test_matchers_suite(void)
 {
     Suite *s = suite_create("matchers");
@@ -700,6 +756,8 @@ Suite *test_matchers_suite(void)
     tc_matchers = tcase_create("matchers");
     suite_add_tcase(s, tc_matchers);
     tcase_add_checked_fixture(tc_matchers, setup, teardown);
+    tcase_add_test(tc_matchers, test_hash_matcher_exact_size_does_not_narrow_file_length);
+    tcase_add_test(tc_matchers, test_fmap_matcher_counts_overlap_once);
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);

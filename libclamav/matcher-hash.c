@@ -353,9 +353,19 @@ void hm_flush(struct cli_matcher *root)
     }
 }
 
-bool cli_hm_have_size(const struct cli_matcher *root, cli_hash_type_t type, uint32_t size)
+/* Exact-size signature tables still use 32-bit keys. Validate the input
+ * before narrowing it, so a large file cannot select a smaller size bucket. */
+static const struct cli_htu32_element *hm_find_size(const struct cli_matcher *root, cli_hash_type_t type, uint64_t size)
 {
-    return (size && size != 0xffffffff && root && root->hm.sizehashes[type].capacity && cli_htu32_find(&root->hm.sizehashes[type], size));
+    if (!root || !size || size >= UINT32_MAX || !root->hm.sizehashes[type].capacity)
+        return NULL;
+
+    return cli_htu32_find(&root->hm.sizehashes[type], (uint32_t)size);
+}
+
+bool cli_hm_have_size(const struct cli_matcher *root, cli_hash_type_t type, uint64_t size)
+{
+    return hm_find_size(root, type, size) != NULL;
 }
 
 bool cli_hm_have_wild(const struct cli_matcher *root, cli_hash_type_t type)
@@ -400,15 +410,15 @@ static cl_error_t hm_scan(const uint8_t *digest, const char **virname, const str
 }
 
 /* cli_hm_scan will scan only size-specific hashes, if any */
-cl_error_t cli_hm_scan(const uint8_t *digest, uint32_t size, const char **virname, const struct cli_matcher *root, cli_hash_type_t type)
+cl_error_t cli_hm_scan(const uint8_t *digest, uint64_t size, const char **virname, const struct cli_matcher *root, cli_hash_type_t type)
 {
     const struct cli_htu32_element *item;
     struct cli_sz_hash *szh;
 
-    if (!digest || !size || size == 0xffffffff || !root || !root->hm.sizehashes[type].capacity)
+    if (!digest)
         return CL_CLEAN;
 
-    item = cli_htu32_find(&root->hm.sizehashes[type], size);
+    item = hm_find_size(root, type, size);
     if (!item)
         return CL_CLEAN;
 

@@ -1290,8 +1290,11 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         bytes = MIN(ctx->fmap->len - offset, SCANBUFF);
         if (!(buff = fmap_need_off_once(ctx->fmap, offset, bytes)))
             break;
+        /* Match across the overlap, but count and hash each byte only once. */
+        const uint32_t overlap   = offset ? maxpatlen : 0;
+        const uint32_t new_bytes = bytes > overlap ? bytes - overlap : 0;
         if (ctx->scanned)
-            *ctx->scanned += bytes;
+            *ctx->scanned += new_bytes;
 
         if (target_ac_root) {
             const char *virname = NULL;
@@ -1319,18 +1322,15 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
                     type = ret;
             }
 
-            /* if (bytes <= (maxpatlen * (offset!=0))), it means the last window finished the file hashing *
-             *   since the last window is responsible for adding intersection between windows (maxpatlen)  */
-            if (hdb && (bytes > (maxpatlen * (offset != 0)))) {
-                const void *data  = buff + maxpatlen * (offset != 0);
-                uint32_t data_len = bytes - maxpatlen * (offset != 0);
+            if (hdb && new_bytes) {
+                const void *data = buff + overlap;
 
                 for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
                     /*
                      * Compute the hash for the current data chunk, if we need to.
                      */
                     if (need_hash[hash_type] && !ctx->fmap->have_hash[hash_type]) {
-                        if (cl_update_hash(hashctx[hash_type], data, data_len)) {
+                        if (cl_update_hash(hashctx[hash_type], data, new_bytes)) {
                             const char *hash_name = cli_hash_name(hash_type);
                             cli_errmsg("cli_scan_fmap: Error calculating %s hash!\n", hash_name);
                             ret = CL_EREAD;
