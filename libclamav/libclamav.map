@@ -191,6 +191,9 @@ CLAMAV_PRIVATE {
     cli_initroots;
     cli_scan_buff;
     cli_scan_fmap;
+    hm_addhash_bin;
+    cli_hm_have_size;
+    cli_hm_scan;
     cli_check_auth_header;
     cli_genhash_pe;
     html_screnc_decode;

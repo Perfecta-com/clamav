@@ -698,8 +698,11 @@ START_TEST(test_hash_matcher_exact_size_does_not_narrow_file_length)
     const uint32_t exact_size              = 17;
     const uint64_t large_size              = (uint64_t)UINT32_MAX + 1 + exact_size;
     const char *name                       = NULL;
-    char *signature_name                   = CLI_MPOOL_STRDUP(ctx.engine->mempool, "Test.ExactSize");
+    const char signature_label[]           = "Test.ExactSize";
+    char *signature_name                   = MPOOL_CALLOC(ctx.engine->mempool, 1, sizeof(signature_label));
+
     ck_assert_ptr_nonnull(signature_name);
+    memcpy(signature_name, signature_label, sizeof(signature_label));
 
     ck_assert_int_eq(hm_addhash_bin((struct cl_engine *)ctx.engine, HASH_PURPOSE_WHOLE_FILE_DETECT,
                                   digest, CLI_HASH_SHA2_256, exact_size, signature_name),
@@ -733,7 +736,7 @@ START_TEST(test_fmap_matcher_counts_overlap_once)
     ctx.scanned = &scanned;
 
     for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
-        fmap_t *map = fmap_open_memory(buffer, lengths[i], NULL);
+        cl_fmap_t *map = cl_fmap_open_memory(buffer, lengths[i]);
         ck_assert_ptr_nonnull(map);
         ctx.fmap                                     = map;
         ctx.recursion_stack[ctx.recursion_level].fmap = map;
@@ -742,7 +745,7 @@ START_TEST(test_fmap_matcher_counts_overlap_once)
         ck_assert_int_eq(cli_scan_fmap(&ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
         ck_assert_uint_eq(scanned, lengths[i]);
 
-        fmap_free(map);
+        cl_fmap_close(map);
     }
     ctx.fmap                                     = &thefmap;
     ctx.recursion_stack[ctx.recursion_level].fmap = &thefmap;
