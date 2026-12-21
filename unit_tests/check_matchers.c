@@ -719,6 +719,8 @@ START_TEST(test_fmap_matcher_counts_overlap_once)
     const size_t lengths[]   = {SCANBUFF, SCANBUFF + 1};
     uint64_t scanned         = 0;
     unsigned char *buffer    = calloc(SCANBUFF + 1, 1);
+    size_t i;
+
     ck_assert_ptr_nonnull(buffer);
 
     root->ac_only = 1;
@@ -730,7 +732,7 @@ START_TEST(test_fmap_matcher_counts_overlap_once)
     ck_assert_uint_gt(root->maxpatlen, 0);
     ctx.scanned = &scanned;
 
-    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+    for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
         fmap_t *map = fmap_open_memory(buffer, lengths[i], NULL);
         ck_assert_ptr_nonnull(map);
         ctx.fmap                                     = map;
