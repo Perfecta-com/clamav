@@ -261,6 +261,10 @@ struct cli_pwdb {
     struct cli_pwdb *next;
 };
 
+/* Internal database load state, stored in cl_engine.dboptions. */
+#define CLI_DB_LOAD_STARTED      (UINT32_C(1) << 30)
+#define CLI_DB_RAW_LITERAL_READY (UINT32_C(1) << 31)
+
 struct cl_engine {
     uint32_t refcount; /* reference counter */
     uint32_t sdb;

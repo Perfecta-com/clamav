@@ -51,6 +51,9 @@ Create temporary files in DIRECTORY. Directory must be writable for the '@CLAMAV
 \fB\-\-leave\-temps\fR
 Do not remove temporary files.
 .TP
+\fB\-\-large\-file\-raw\fR
+On 64-bit Linux and macOS, match literal signatures against the raw bytes of explicitly named regular files up to 50 GiB. Use \fB\-d\fR with exactly one local .ndb file containing signatures of the form name:0:*:hex (at least three literal bytes). This mode only tests those signatures against bytes stored in the file. Archive members and normalized document contents are outside its scan scope. The usual scan size and time budgets still apply. Use \fB\-\-max\-scansize=50G\fR to allow the entire 50 GiB. Exceeding the size or scan budget is a scan error.
+.TP
 \fB\-\-force\-to\-disk\fR
 This option causes memory or nested map scans to dump the content to disk. If you turn on this option, more data is written to disk and is available when the LeaveTemporaryFiles option is enabled.
 .TP

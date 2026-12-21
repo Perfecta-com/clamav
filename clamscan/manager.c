@@ -317,6 +317,15 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
     const char *scan_path   = filename;
     char *real_filter_path  = NULL;
 
+    const bool raw_literal = options && (options->general & CL_SCAN_GENERAL_RAW_LITERAL);
+    uint64_t bytes_before = info.bytes_scanned;
+    int open_flags = O_RDONLY | O_BINARY;
+
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if (raw_literal)
+        open_flags |= O_NONBLOCK;
+#endif
+
     action_source_init(&action_source);
 
     if (NULL == filename || NULL == engine || NULL == opts || NULL == options) {
@@ -409,7 +418,7 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
         }
 #endif
 
-        if (!sb.st_size) {
+        if (!sb.st_size && !raw_literal) {
             if (!printinfected)
                 logg(LOGG_INFO, "%s: Empty file\n", filename);
 
@@ -463,7 +472,7 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
 
     logg(LOGG_DEBUG, "Scanning %s\n", filename);
 
-    if (!action && (fd = safe_open(scan_path, O_RDONLY | O_BINARY)) == -1) {
+    if (!action && (fd = safe_open(scan_path, open_flags)) == -1) {
         logg(LOGG_WARNING, "Can't open file %s: %s\n", filename, strerror(errno));
         info.errors++;
         goto done;
@@ -490,7 +499,12 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
         case CL_VERDICT_NOTHING_FOUND: {
             if (CL_SUCCESS == ret) {
                 if (!printinfected && printclean) {
-                    mprintf(LOGG_INFO, "%s: OK\n", filename);
+                    if (raw_literal) {
+                        mprintf(LOGG_INFO, "%s: Raw literal scan complete (" STDu64 " bytes), no match\n",
+                                filename, info.bytes_scanned - bytes_before);
+                    } else {
+                        mprintf(LOGG_INFO, "%s: OK\n", filename);
+                    }
                 }
                 info.files++;
             } else {
@@ -511,6 +525,10 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
 
         case CL_VERDICT_STRONG_INDICATOR:
         case CL_VERDICT_POTENTIALLY_UNWANTED: {
+            if (raw_literal && !printinfected) {
+                mprintf(LOGG_INFO, "%s: Raw literal scan matched after submitting " STDu64 " bytes\n",
+                        filename, info.bytes_scanned - bytes_before);
+            }
             if (optget(opts, "archive-verbose")->enabled) {
                 if (chain.nchains > 1) {
                     char str[128];
@@ -1271,7 +1289,18 @@ static int scan_files(struct cl_engine *engine, const struct optstruct *opts, st
 #endif
 
     while ((filename = filelist(opts, &ret)) && (file = strdup(filename))) {
-        if (!strcmp(file, "-")) {
+        if (options->general & CL_SCAN_GENERAL_RAW_LITERAL) {
+            if (!strcmp(file, "-") || LSTAT(file, &sb) != 0 || !S_ISREG(sb.st_mode)
+#ifdef C_LINUX
+                || (procdev && sb.st_dev == procdev)
+#endif
+                ) {
+                logg(LOGG_ERROR, "%s: Raw literal scan requires a regular file\n", file);
+                info.errors++;
+            } else {
+                scanfile(file, engine, opts, options);
+            }
+        } else if (!strcmp(file, "-")) {
             /* scan data from stdin */
             ret = scanstdin(engine, opts, options);
         } else if (LSTAT(file, &sb) == -1) {
@@ -1329,10 +1358,43 @@ static int scan_files(struct cl_engine *engine, const struct optstruct *opts, st
     return ret;
 }
 
+static bool raw_literal_options_valid(const struct optstruct *opts)
+{
+    const struct optstruct *db = optget(opts, "database");
+    const struct optstruct *opt;
+
+    if (optget(opts, "max-scantime")->numarg < 0 ||
+        optget(opts, "max-scantime")->numarg > UINT32_MAX) {
+        logg(LOGG_ERROR, "--max-scantime is out of range for --large-file-raw\n");
+        return false;
+    }
+    if (!opts->filename || !db->active || db->nextarg) {
+        logg(LOGG_ERROR, "--large-file-raw requires file operands and exactly one -d database\n");
+        return false;
+    }
+
+    for (opt = opts; opt; opt = opt->next) {
+        const char *cmd = opt->cmd;
+        if (!opt->active || !cmd)
+            continue;
+        if (!strcmp(cmd, "large-file-raw") || !strcmp(cmd, "database") ||
+            !strcmp(cmd, "max-scansize") || !strcmp(cmd, "max-scantime") ||
+            !strcmp(cmd, "stdout") || !strcmp(cmd, "quiet") || !strcmp(cmd, "verbose") ||
+            !strcmp(cmd, "debug") || !strcmp(cmd, "log") || !strcmp(cmd, "no-summary") ||
+            !strcmp(cmd, "infected") || !strcmp(cmd, "suppress-ok-results"))
+            continue;
+        logg(LOGG_ERROR, "--%s cannot be combined with --large-file-raw\n", cmd);
+        return false;
+    }
+
+    return true;
+}
+
 int scanmanager(const struct optstruct *opts)
 {
     int ret = 0;
     int i;
+    const bool raw_literal = optget(opts, "large-file-raw")->enabled;
     struct cl_scan_options options;
     unsigned int dboptions = 0, dirlnk = 1, filelnk = 1;
     struct cl_engine *engine = NULL;
@@ -1350,6 +1412,9 @@ int scanmanager(const struct optstruct *opts)
 
     char *cvdcertsdir = NULL;
     STATBUF statbuf;
+
+    if (raw_literal && !raw_literal_options_valid(opts))
+        return 2;
 
     /* Initialize scan options struct */
     memset(&options, 0, sizeof(struct cl_scan_options));
@@ -1590,6 +1655,9 @@ int scanmanager(const struct optstruct *opts)
             goto done;
         }
     }
+
+    if (raw_literal)
+        dboptions = CL_DB_RAW_LITERAL;
 
     if ((opt = optget(opts, "database"))->active) {
         while (opt) {
@@ -1987,6 +2055,11 @@ int scanmanager(const struct optstruct *opts)
         procdev = sb.st_dev;
     }
 #endif
+
+    if (raw_literal) {
+        memset(&options, 0, sizeof(options));
+        options.general = CL_SCAN_GENERAL_RAW_LITERAL;
+    }
 
     if (optget(opts, "file-list")->enabled || opts->filename) {
         /* scan the files listed in the --file-list, or it that's not specified, then

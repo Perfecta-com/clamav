@@ -347,6 +347,8 @@ void help(void)
     mprintf(LOGG_INFO, "    --dumpcerts                          Dump authenticode certificate chain in PE files.\n");
     mprintf(LOGG_INFO, "\n");
     mprintf(LOGG_INFO, "    --max-scantime=#n                    Scan time longer than this will be skipped and assumed clean (milliseconds).\n");
+    mprintf(LOGG_INFO, "    --large-file-raw                     Match local literal signatures in regular files up to 50 GiB.\n");
+    mprintf(LOGG_INFO, "                                         Requires one target-0 literal .ndb database; raw bytes only.\n");
     mprintf(LOGG_INFO, "    --max-filesize=#n                    Files larger than this will be skipped and assumed clean.\n");
     mprintf(LOGG_INFO, "    --max-scansize=#n                    The maximum amount of data to scan for each container file (**).\n");
     mprintf(LOGG_INFO, "    --max-files=#n                       The maximum number of files to scan for each container file (**).\n");

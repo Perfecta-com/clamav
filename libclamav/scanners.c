@@ -6405,7 +6405,7 @@ cl_error_t cl_scandesc(
     struct cl_scan_options *scanoptions)
 {
     cl_error_t status;
-    uint64_t scanned_out;
+    uint64_t scanned_out = 0;
     cl_verdict_t verdict_out = CL_VERDICT_NOTHING_FOUND;
 
     status = cl_scandesc_ex(
@@ -6489,6 +6489,133 @@ cl_error_t cl_scandesc_callback(
     return status;
 }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+#define RAW_LITERAL_MAX_FILESIZE (UINT64_C(50) * 1024 * 1024 * 1024)
+#define RAW_LITERAL_WINDOW (1024 * 1024)
+
+static cl_error_t scan_raw_literal_file(int fd, cl_verdict_t *verdict_out,
+                                        const char **last_alert_out, uint64_t *scanned_out,
+                                        const struct cl_engine *engine, struct cl_scan_options *options,
+                                        void *context)
+{
+    const struct cli_matcher *root = engine->root[0];
+    struct stat before, after;
+    struct timespec start, now;
+    cli_ctx ctx = {0};
+    uint64_t size, offset = 0;
+    size_t overlap, carry = 0;
+    unsigned char *buffer;
+    const char *alert_name = NULL;
+    cl_error_t ret = CL_SUCCESS;
+
+    if (sizeof(size_t) < 8 || sizeof(off_t) < 8 ||
+        !(engine->dboptions & CL_DB_COMPILED) || !(engine->dboptions & CLI_DB_RAW_LITERAL_READY))
+        return CL_EARG;
+
+    if (fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size < 0)
+        return CL_ESTAT;
+
+    size = (uint64_t)before.st_size;
+    if (size > RAW_LITERAL_MAX_FILESIZE ||
+        (engine->maxscansize && size > engine->maxscansize) ||
+        (scanned_out && size > UINT64_MAX - *scanned_out))
+        return CL_EMAXSIZE;
+
+    if (engine->maxscantime && clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return CL_ESTATE;
+
+    overlap = root->maxpatlen - 1;
+    buffer = malloc(RAW_LITERAL_WINDOW + overlap);
+    if (!buffer)
+        return CL_EMEM;
+
+    ctx.options = options;
+    while (offset < size) {
+        size_t requested = MIN(size - offset, RAW_LITERAL_WINDOW);
+        ssize_t received = pread(fd, buffer + carry, requested, (off_t)offset);
+
+        if (received < 0 && errno == EINTR)
+            received = 0;
+        else if (received <= 0) {
+            ret = CL_EREAD;
+            break;
+        }
+
+        if (received > 0) {
+            size_t length = carry + (size_t)received;
+
+            /* Only window-relative offsets reach the matcher. Every signature
+             * can match anywhere, including across adjacent reads. */
+            ret = cli_bm_scanbuff(buffer, (uint32_t)length, &alert_name, NULL,
+                                 root, 0, NULL, NULL, &ctx);
+            if (ret != CL_CLEAN && ret != CL_VIRUS)
+                break;
+
+            offset += (uint64_t)received;
+            if (ret == CL_CLEAN) {
+                carry = MIN(overlap, length);
+                memmove(buffer, buffer + length - carry, carry);
+            }
+        }
+
+        if (engine->maxscantime) {
+            int64_t elapsed_ns;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                ret = CL_ESTATE;
+                break;
+            }
+            elapsed_ns = ((int64_t)now.tv_sec - (int64_t)start.tv_sec) * INT64_C(1000000000) +
+                         (now.tv_nsec - start.tv_nsec);
+            if (elapsed_ns >= (int64_t)engine->maxscantime * INT64_C(1000000)) {
+                ret = CL_ETIMEOUT;
+                break;
+            }
+        }
+        if (ret == CL_VIRUS)
+            break;
+    }
+    free(buffer);
+
+    if (scanned_out)
+        *scanned_out += offset;
+    if (ret != CL_CLEAN && ret != CL_VIRUS)
+        return ret;
+
+    if (ret == CL_CLEAN) {
+        unsigned char extra;
+        if (pread(fd, &extra, sizeof(extra), (off_t)size) != 0)
+            return CL_EREAD;
+    }
+
+    if (fstat(fd, &after) != 0)
+        return CL_ESTAT;
+#if defined(C_DARWIN)
+#define RAW_MTIME st_mtimespec
+#define RAW_CTIME st_ctimespec
+#else
+#define RAW_MTIME st_mtim
+#define RAW_CTIME st_ctim
+#endif
+    if (before.st_size != after.st_size ||
+        before.RAW_MTIME.tv_sec != after.RAW_MTIME.tv_sec ||
+        before.RAW_MTIME.tv_nsec != after.RAW_MTIME.tv_nsec ||
+        before.RAW_CTIME.tv_sec != after.RAW_CTIME.tv_sec ||
+        before.RAW_CTIME.tv_nsec != after.RAW_CTIME.tv_nsec)
+        return CL_EREAD;
+#undef RAW_MTIME
+#undef RAW_CTIME
+
+    if (ret == CL_VIRUS) {
+        *verdict_out = CL_VERDICT_STRONG_INDICATOR;
+        if (last_alert_out)
+            *last_alert_out = alert_name;
+        if (engine->cb_virus_found)
+            engine->cb_virus_found(fd, alert_name, context);
+    }
+    return CL_SUCCESS;
+}
+#endif
+
 cl_error_t cl_scandesc_ex(
     int desc,
     const char *filename,
@@ -6508,6 +6635,26 @@ cl_error_t cl_scandesc_ex(
     cl_fmap_t *map    = NULL;
     STATBUF sb;
     char *filename_base = NULL;
+
+    if (!engine || !scanoptions)
+        return CL_ENULLARG;
+
+    if ((engine->dboptions & CL_DB_RAW_LITERAL) ||
+        (scanoptions->general & CL_SCAN_GENERAL_RAW_LITERAL)) {
+        if (verdict_out)
+            *verdict_out = CL_VERDICT_NOTHING_FOUND;
+        if (last_alert_out)
+            *last_alert_out = NULL;
+#if defined(C_LINUX) || defined(C_DARWIN)
+        if ((engine->dboptions & CL_DB_RAW_LITERAL) && verdict_out &&
+            scanoptions->general == CL_SCAN_GENERAL_RAW_LITERAL &&
+            !scanoptions->parse && !scanoptions->heuristic && !scanoptions->mail && !scanoptions->dev &&
+            !hash_hint && !hash_out && !hash_alg && !file_type_hint && !file_type_out) {
+            return scan_raw_literal_file(desc, verdict_out, last_alert_out, scanned_out, engine, scanoptions, context);
+        }
+#endif
+        return CL_EARG;
+    }
 
     if (FSTAT(desc, &sb) == -1) {
         cli_errmsg("cl_scandesc_callback: Can't fstat descriptor %d\n", desc);
@@ -6633,6 +6780,12 @@ cl_error_t cl_scanmap_ex(
     const char *file_type_hint,
     char **file_type_out)
 {
+    if (!engine || !scanoptions)
+        return CL_ENULLARG;
+    if ((engine->dboptions & CL_DB_RAW_LITERAL) ||
+        (scanoptions->general & CL_SCAN_GENERAL_RAW_LITERAL))
+        return CL_EARG;
+
     if ((engine->maxfilesize > 0) && (map->len > engine->maxfilesize)) {
         cli_dbgmsg("cl_scandesc_callback: File too large (%zu bytes), ignoring\n", map->len);
         if (scanoptions->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX) {
@@ -6741,7 +6894,7 @@ cl_error_t cl_scanfile_callback(
     void *context)
 {
     cl_error_t status;
-    uint64_t scanned_out;
+    uint64_t scanned_out = 0;
     cl_verdict_t verdict_out = CL_VERDICT_NOTHING_FOUND;
 
     status = cl_scanfile_ex(
@@ -6791,18 +6944,23 @@ cl_error_t cl_scanfile_ex(
     char **file_type_out)
 {
     int fd;
+    int open_flags = O_RDONLY | O_BINARY;
     cl_error_t ret;
     const char *fname = cli_to_utf8_maybe_alloc(filename);
+
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if (scanoptions && (scanoptions->general & CL_SCAN_GENERAL_RAW_LITERAL))
+        open_flags |= O_NONBLOCK;
+#endif
 
     if (!fname)
         return CL_EARG;
 
-    if ((fd = safe_open(fname, O_RDONLY | O_BINARY)) == -1) {
-        if (errno == EACCES) {
-            return CL_EACCES;
-        } else {
-            return CL_EOPEN;
-        }
+    if ((fd = safe_open(fname, open_flags)) == -1) {
+        ret = errno == EACCES ? CL_EACCES : CL_EOPEN;
+        if (fname != filename)
+            free((char *)fname);
+        return ret;
     }
 
     if (fname != filename)

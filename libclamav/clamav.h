@@ -169,6 +169,8 @@ typedef enum cl_error_t {
                                           *  Means: 1. CVD must be signed with external `.sign` file.
                                           *         2. Disables support for `.fp` signatures. */
 
+#define CL_DB_RAW_LITERAL      0x800000 /** Load one local target-0, any-offset, fixed-byte .ndb database. */
+
 /* recommended db settings */
 #define CL_DB_STDOPT (CL_DB_PHISHING | CL_DB_PHISHING_URLS | CL_DB_BYTECODE)
 
@@ -190,6 +192,8 @@ struct cl_scan_options {
 #define CL_SCAN_GENERAL_STORE_HTML_URIS             0x20 /** when collect-metadata enabled: store uris found in html <a and <form tags */
 #define CL_SCAN_GENERAL_STORE_PDF_URIS              0x40 /** when collect-metadata enabled: store uris found in pdf /URI tags */
 #define CL_SCAN_GENERAL_STORE_EXTRA_HASHES          0x80 /** when collect-metadata enabled: calculate and store each type of supported file hash */
+
+#define CL_SCAN_GENERAL_RAW_LITERAL                 0x100 /** Scan a regular file as raw bytes with CL_DB_RAW_LITERAL. */
 
 /* parsing capabilities options */
 #define CL_SCAN_PARSE_ARCHIVE                       0x1
@@ -1453,6 +1457,12 @@ extern cl_error_t cl_scandesc_callback(
  * additional hints to the scanning engine, such as a file hash and file type.
  *
  * This variant also upgrades the `scanned` output parameter to a 64-bit integer.
+ *
+ * CL_SCAN_GENERAL_RAW_LITERAL requires a compiled CL_DB_RAW_LITERAL engine and
+ * a regular file on 64-bit Linux or macOS. It supports up to 50 GiB, subject
+ * to the engine's scan size and time budgets. It matches literal bytes without
+ * parsing the file or consulting the clean cache. Other scan flags, hints and
+ * hash/type outputs are incompatible with this mode.
  *
  * @param desc               File descriptor of an open file. The caller must provide this or the map.
  * @param filename           (Optional) Filepath of the open file descriptor or file map.

@@ -5370,6 +5370,98 @@ done:
     return ret;
 }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+static cl_error_t load_raw_literal_db(const char *path, struct cl_engine *engine, unsigned int *signo)
+{
+    char line[FILEBUFF];
+    size_t pos = 0, line_number = 1;
+    unsigned int count = 0;
+    struct stat sb;
+    FILE *file;
+    int fd, ch;
+    cl_error_t ret;
+
+    if (!path || !cli_strbcasestr(path, ".ndb") ||
+        sizeof(size_t) < 8 || sizeof(off_t) < 8) {
+        return CL_EARG;
+    }
+
+    fd = safe_open(path, O_RDONLY | O_NONBLOCK | O_BINARY);
+    if (fd < 0)
+        return CL_EOPEN;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return CL_ESTAT;
+    }
+    file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        return CL_EOPEN;
+    }
+
+    ret = cli_initroots(engine, CL_DB_RAW_LITERAL);
+    if (ret != CL_SUCCESS)
+        goto done;
+    if (engine->root[0]->ac_only) {
+        ret = CL_EARG;
+        goto done;
+    }
+
+    while ((ch = fgetc(file)) != EOF || pos > 0) {
+        const char *tokens[5];
+        size_t length;
+
+        if (ch != '\n' && ch != EOF) {
+            if (ch == '\0' || pos == sizeof(line) - 1) {
+                ret = CL_EMALFDB;
+                goto done;
+            }
+            line[pos++] = (char)ch;
+            continue;
+        }
+
+        if (pos && line[pos - 1] == '\r')
+            pos--;
+        line[pos] = '\0';
+        pos = 0;
+
+        if (line[0] && line[0] != '#') {
+            if (cli_strtokenize(line, ':', 5, tokens) != 4 ||
+                !tokens[0][0] || strcmp(tokens[1], "0") || strcmp(tokens[2], "*")) {
+                ret = CL_EMALFDB;
+                goto done;
+            }
+            length = strspn(tokens[3], "0123456789abcdefABCDEF");
+            if (tokens[3][length] || length < 6 || length % 2 || count == UINT_MAX) {
+                ret = CL_EMALFDB;
+                goto done;
+            }
+            ret = cli_add_content_match_pattern(engine->root[0], tokens[0], tokens[3],
+                                                0, 0, 0, "*", NULL, CL_DB_RAW_LITERAL);
+            if (ret != CL_SUCCESS)
+                goto done;
+            count++;
+        }
+        line_number++;
+    }
+
+    if (ferror(file)) {
+        ret = CL_EREAD;
+    } else if (!count || (signo && *signo > UINT_MAX - count)) {
+        ret = CL_EMALFDB;
+    } else if (signo) {
+        *signo += count;
+    }
+
+done:
+    if (ret == CL_EMALFDB)
+        cli_errmsg("Raw literal database requires nonempty, fixed-byte name:0:*:hex signatures (line %zu).\n",
+                   line_number);
+    fclose(file);
+    return ret;
+}
+#endif
+
 cl_error_t cl_load(const char *path, struct cl_engine *engine, unsigned int *signo, unsigned int dboptions)
 {
     STATBUF sb;
@@ -5386,6 +5478,25 @@ cl_error_t cl_load(const char *path, struct cl_engine *engine, unsigned int *sig
         cli_errmsg("cl_load: can't load new databases when engine is already compiled\n");
         return CL_EARG;
     }
+
+    if (engine->dboptions & CL_DB_RAW_LITERAL)
+        return CL_EARG;
+    if (dboptions & CL_DB_RAW_LITERAL) {
+#if defined(C_LINUX) || defined(C_DARWIN)
+        if (dboptions != CL_DB_RAW_LITERAL || (engine->dboptions & CLI_DB_LOAD_STARTED))
+            return CL_EARG;
+
+        /* A partially loaded literal database cannot be reused. */
+        engine->dboptions |= CL_DB_RAW_LITERAL | CLI_DB_LOAD_STARTED;
+        ret = load_raw_literal_db(path, engine, signo);
+        if (ret == CL_SUCCESS)
+            engine->dboptions |= CLI_DB_RAW_LITERAL_READY;
+        return ret;
+#else
+        return CL_EARG;
+#endif
+    }
+    engine->dboptions |= CLI_DB_LOAD_STARTED;
 
     if (CLAMSTAT(path, &sb) == -1) {
         switch (errno) {
@@ -6054,6 +6165,13 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
 
     if (!engine) {
         return CL_ENULLARG;
+    }
+
+    if (engine->dboptions & CL_DB_RAW_LITERAL) {
+        if (!(engine->dboptions & CLI_DB_RAW_LITERAL_READY))
+            return CL_ESTATE;
+        engine->dboptions |= CL_DB_COMPILED;
+        return CL_SUCCESS;
     }
 
     /*
