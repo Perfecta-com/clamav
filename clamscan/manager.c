@@ -317,7 +317,8 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
     const char *scan_path   = filename;
     char *real_filter_path  = NULL;
 
-    const bool raw_literal = options && (options->general & CL_SCAN_GENERAL_RAW_LITERAL);
+    const bool raw_zip = options && (options->general & CL_SCAN_GENERAL_RAW_ZIP);
+    const bool raw_literal = raw_zip || (options && (options->general & CL_SCAN_GENERAL_RAW_LITERAL));
     uint64_t bytes_before = info.bytes_scanned;
     int open_flags = O_RDONLY | O_BINARY;
 
@@ -500,16 +501,22 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
             if (CL_SUCCESS == ret) {
                 if (!printinfected && printclean) {
                     if (raw_literal) {
-                        mprintf(LOGG_INFO, "%s: Raw literal scan complete (" STDu64 " bytes), no match\n",
-                                filename, info.bytes_scanned - bytes_before);
+                        mprintf(LOGG_INFO, "%s: %s literal scan complete (" STDu64 " bytes), no match\n",
+                                filename, raw_zip ? "ZIP" : "Raw", info.bytes_scanned - bytes_before);
                     } else {
                         mprintf(LOGG_INFO, "%s: OK\n", filename);
                     }
                 }
                 info.files++;
             } else {
-                if (!printinfected)
-                    logg(LOGG_INFO, "%s: %s ERROR\n", filename, cl_strerror(ret));
+                if (!printinfected) {
+                    if (raw_zip) {
+                        logg(LOGG_INFO, "%s: ZIP literal scan incomplete: %s ERROR\n",
+                             filename, cl_strerror(ret));
+                    } else {
+                        logg(LOGG_INFO, "%s: %s ERROR\n", filename, cl_strerror(ret));
+                    }
+                }
 
                 info.errors++;
             }
@@ -526,8 +533,8 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
         case CL_VERDICT_STRONG_INDICATOR:
         case CL_VERDICT_POTENTIALLY_UNWANTED: {
             if (raw_literal && !printinfected) {
-                mprintf(LOGG_INFO, "%s: Raw literal scan matched after submitting " STDu64 " bytes\n",
-                        filename, info.bytes_scanned - bytes_before);
+                mprintf(LOGG_INFO, "%s: %s literal scan matched after submitting " STDu64 " bytes\n",
+                        filename, raw_zip ? "ZIP" : "Raw", info.bytes_scanned - bytes_before);
             }
             if (optget(opts, "archive-verbose")->enabled) {
                 if (chain.nchains > 1) {
@@ -1289,7 +1296,7 @@ static int scan_files(struct cl_engine *engine, const struct optstruct *opts, st
 #endif
 
     while ((filename = filelist(opts, &ret)) && (file = strdup(filename))) {
-        if (options->general & CL_SCAN_GENERAL_RAW_LITERAL) {
+        if (options->general & (CL_SCAN_GENERAL_RAW_LITERAL | CL_SCAN_GENERAL_RAW_ZIP)) {
             if (!strcmp(file, "-") || LSTAT(file, &sb) != 0 || !S_ISREG(sb.st_mode)
 #ifdef C_LINUX
                 || (procdev && sb.st_dev == procdev)
@@ -1358,18 +1365,23 @@ static int scan_files(struct cl_engine *engine, const struct optstruct *opts, st
     return ret;
 }
 
-static bool raw_literal_options_valid(const struct optstruct *opts)
+static bool raw_literal_options_valid(const struct optstruct *opts, bool raw_zip)
 {
     const struct optstruct *db = optget(opts, "database");
     const struct optstruct *opt;
+    const char *mode = raw_zip ? "--large-file-zip" : "--large-file-raw";
 
+    if (raw_zip && optget(opts, "large-file-raw")->enabled) {
+        logg(LOGG_ERROR, "--large-file-zip and --large-file-raw are mutually exclusive\n");
+        return false;
+    }
     if (optget(opts, "max-scantime")->numarg < 0 ||
         optget(opts, "max-scantime")->numarg > UINT32_MAX) {
-        logg(LOGG_ERROR, "--max-scantime is out of range for --large-file-raw\n");
+        logg(LOGG_ERROR, "--max-scantime is out of range for %s\n", mode);
         return false;
     }
     if (!opts->filename || !db->active || db->nextarg) {
-        logg(LOGG_ERROR, "--large-file-raw requires file operands and exactly one -d database\n");
+        logg(LOGG_ERROR, "%s requires file operands and exactly one -d database\n", mode);
         return false;
     }
 
@@ -1377,13 +1389,14 @@ static bool raw_literal_options_valid(const struct optstruct *opts)
         const char *cmd = opt->cmd;
         if (!opt->active || !cmd)
             continue;
-        if (!strcmp(cmd, "large-file-raw") || !strcmp(cmd, "database") ||
+        if (!strcmp(cmd, "large-file-raw") || !strcmp(cmd, "large-file-zip") ||
+            !strcmp(cmd, "database") || (raw_zip && !strcmp(cmd, "max-files")) ||
             !strcmp(cmd, "max-scansize") || !strcmp(cmd, "max-scantime") ||
             !strcmp(cmd, "stdout") || !strcmp(cmd, "quiet") || !strcmp(cmd, "verbose") ||
             !strcmp(cmd, "debug") || !strcmp(cmd, "log") || !strcmp(cmd, "no-summary") ||
             !strcmp(cmd, "infected") || !strcmp(cmd, "suppress-ok-results"))
             continue;
-        logg(LOGG_ERROR, "--%s cannot be combined with --large-file-raw\n", cmd);
+        logg(LOGG_ERROR, "--%s cannot be combined with %s\n", cmd, mode);
         return false;
     }
 
@@ -1394,7 +1407,8 @@ int scanmanager(const struct optstruct *opts)
 {
     int ret = 0;
     int i;
-    const bool raw_literal = optget(opts, "large-file-raw")->enabled;
+    const bool raw_zip = optget(opts, "large-file-zip")->enabled;
+    const bool raw_literal = raw_zip || optget(opts, "large-file-raw")->enabled;
     struct cl_scan_options options;
     unsigned int dboptions = 0, dirlnk = 1, filelnk = 1;
     struct cl_engine *engine = NULL;
@@ -1413,7 +1427,7 @@ int scanmanager(const struct optstruct *opts)
     char *cvdcertsdir = NULL;
     STATBUF statbuf;
 
-    if (raw_literal && !raw_literal_options_valid(opts))
+    if (raw_literal && !raw_literal_options_valid(opts, raw_zip))
         return 2;
 
     /* Initialize scan options struct */
@@ -2058,7 +2072,7 @@ int scanmanager(const struct optstruct *opts)
 
     if (raw_literal) {
         memset(&options, 0, sizeof(options));
-        options.general = CL_SCAN_GENERAL_RAW_LITERAL;
+        options.general = raw_zip ? CL_SCAN_GENERAL_RAW_ZIP : CL_SCAN_GENERAL_RAW_LITERAL;
     }
 
     if (optget(opts, "file-list")->enabled || opts->filename) {

@@ -28,6 +28,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <errno.h>
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif
@@ -2149,3 +2150,405 @@ cl_error_t unzip_search_single(cli_ctx *ctx, const char *name, size_t nlen, uint
 done:
     return status;
 }
+#if defined(C_LINUX) || defined(C_DARWIN)
+
+#define ZIP64_END_MAGIC 0x06064b50U
+#define ZIP64_LOCATOR_MAGIC 0x07064b50U
+#define ZIP64_EXTRA_TAG 1
+#define ZIP_DESCRIPTOR_FLAG (1U << 3)
+#define ZIP_LITERAL_FLAGS (ZIP_DESCRIPTOR_FLAG | (1U << 11) | (3U << 1))
+#define ZIP_LITERAL_CHUNK (256 * 1024)
+#define ZIP_LITERAL_MEMBER_LIMIT 65536
+
+struct zip_literal_directory {
+    uint64_t offset;
+    uint64_t size;
+    uint64_t count;
+};
+
+struct zip_literal_member {
+    uint64_t offset;
+    uint64_t compressed;
+    uint64_t expanded;
+    uint32_t crc;
+    uint16_t method;
+    uint16_t flags;
+    uint32_t disk;
+    bool zip64_sizes;
+};
+
+static bool zip_literal_contains(uint64_t limit, uint64_t start, uint64_t length)
+{
+    return start <= limit && length <= limit - start;
+}
+
+static bool zip_literal_read(int fd, uint64_t limit, uint64_t offset, void *data, size_t size)
+{
+    unsigned char *out = data;
+
+    if (!zip_literal_contains(limit, offset, size))
+        return false;
+    while (size != 0) {
+        ssize_t amount = pread(fd, out, size, (off_t)offset);
+        if (amount < 0 && errno == EINTR)
+            continue;
+        if (amount <= 0)
+            return false;
+        out += amount;
+        offset += (uint64_t)amount;
+        size -= (size_t)amount;
+    }
+    return true;
+}
+
+static cl_error_t zip_literal_directory(int fd, uint64_t size, struct zip_literal_directory *dir)
+{
+    uint8_t locator[20], zip64[56];
+    size_t length = MIN(size, SIZEOF_END_OF_CENTRAL + UINT16_MAX), i;
+    uint64_t end, trailer;
+    uint8_t *tail;
+    const uint8_t *record = NULL;
+    cl_error_t ret = CL_EFORMAT;
+
+    if (length < SIZEOF_END_OF_CENTRAL)
+        return CL_EFORMAT;
+    tail = malloc(length);
+    if (!tail)
+        return CL_EMEM;
+    if (!zip_literal_read(fd, size, size - length, tail, length)) {
+        ret = CL_EREAD;
+        goto done;
+    }
+    for (i = length - SIZEOF_END_OF_CENTRAL + 1; i > 0; i--) {
+        const uint8_t *p = tail + i - 1;
+        if ((uint32_t)cli_readint32(p) == ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_END &&
+            (uint16_t)cli_readint16(p + 20) == length - (i - 1) - SIZEOF_END_OF_CENTRAL) {
+            record = p;
+            break;
+        }
+    }
+
+    if (!record || cli_readint16(record + 4) || cli_readint16(record + 6) ||
+        cli_readint16(record + 8) != cli_readint16(record + 10))
+        goto done;
+
+    end = size - length + (uint64_t)(record - tail);
+    trailer = end;
+    dir->count = (uint16_t)cli_readint16(record + 10);
+    dir->size = (uint32_t)cli_readint32(record + 12);
+    dir->offset = (uint32_t)cli_readint32(record + 16);
+
+    if (end >= sizeof(locator) &&
+        zip_literal_read(fd, end, end - sizeof(locator), locator, sizeof(locator)) &&
+        (uint32_t)cli_readint32(locator) == ZIP64_LOCATOR_MAGIC) {
+        uint64_t locator_offset = end - sizeof(locator);
+        uint64_t offset = (uint64_t)cli_readint64(locator + 8);
+        uint64_t length64, count64, size64, offset64;
+
+        if (cli_readint32(locator + 4) != 0 || cli_readint32(locator + 16) != 1 ||
+            !zip_literal_read(fd, locator_offset, offset, zip64, sizeof(zip64)) ||
+            (uint32_t)cli_readint32(zip64) != ZIP64_END_MAGIC ||
+            cli_readint32(zip64 + 16) != 0 || cli_readint32(zip64 + 20) != 0)
+            goto done;
+
+        length64 = (uint64_t)cli_readint64(zip64 + 4);
+        count64 = (uint64_t)cli_readint64(zip64 + 32);
+        size64 = (uint64_t)cli_readint64(zip64 + 40);
+        offset64 = (uint64_t)cli_readint64(zip64 + 48);
+        if (length64 != locator_offset - offset - 12 ||
+            (uint64_t)cli_readint64(zip64 + 24) != count64 ||
+            (dir->count != UINT16_MAX && dir->count != count64) ||
+            (dir->size != UINT32_MAX && dir->size != size64) ||
+            (dir->offset != UINT32_MAX && dir->offset != offset64))
+            goto done;
+
+        trailer = offset;
+        dir->count = count64;
+        dir->size = size64;
+        dir->offset = offset64;
+    } else if (dir->count == UINT16_MAX || dir->size == UINT32_MAX || dir->offset == UINT32_MAX) {
+        goto done;
+    }
+
+    if (zip_literal_contains(trailer, dir->offset, dir->size) &&
+        dir->size == trailer - dir->offset &&
+        dir->count <= dir->size / SIZEOF_CENTRAL_HEADER)
+        ret = CL_SUCCESS;
+
+done:
+    free(tail);
+    return ret;
+}
+
+/* APPNOTE 4.5.3 places values in this order when their legacy field is saturated. */
+static bool zip_literal_extra(int fd, uint64_t offset, uint64_t end, struct zip_literal_member *member)
+{
+    bool found = false;
+    bool need_disk = member->disk == UINT16_MAX;
+    uint64_t *fields[] = {&member->expanded, &member->compressed, &member->offset};
+
+    member->zip64_sizes = member->expanded == UINT32_MAX || member->compressed == UINT32_MAX;
+    while (offset < end) {
+        uint8_t header[4], values[28];
+        size_t length, needed = need_disk ? 4 : 0;
+        size_t pos = 0, i;
+
+        if (!zip_literal_read(fd, end, offset, header, sizeof(header)))
+            return false;
+        offset += sizeof(header);
+        length = (uint16_t)cli_readint16(header + 2);
+        if (!zip_literal_contains(end, offset, length))
+            return false;
+        if (cli_readint16(header) == ZIP64_EXTRA_TAG) {
+            if (found)
+                return false;
+            found = true;
+            for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+                if (*fields[i] == UINT32_MAX)
+                    needed += 8;
+            if (length < needed || !zip_literal_read(fd, end, offset, values, needed))
+                return false;
+            for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+                if (*fields[i] == UINT32_MAX) {
+                    *fields[i] = (uint64_t)cli_readint64(values + pos);
+                    pos += 8;
+                }
+            }
+            if (need_disk)
+                member->disk = (uint32_t)cli_readint32(values + pos);
+        }
+        offset += length;
+    }
+    return found || (!member->zip64_sizes && member->offset != UINT32_MAX && !need_disk);
+}
+
+static bool zip_literal_names_match(int fd, uint64_t end, uint64_t local, uint64_t central, uint16_t length)
+{
+    uint8_t left[512], right[512];
+    size_t remaining = length;
+
+    while (remaining) {
+        size_t count = MIN(remaining, sizeof(left));
+        if (!zip_literal_read(fd, end, local, left, count) ||
+            !zip_literal_read(fd, end, central, right, count) ||
+            memcmp(left, right, count))
+            return false;
+        local += count;
+        central += count;
+        remaining -= count;
+    }
+    return true;
+}
+
+static bool zip_literal_member(int fd, const struct zip_literal_directory *dir, uint64_t *cursor,
+                               uint64_t expected_local, struct zip_literal_member *member)
+{
+    uint8_t central_header[SIZEOF_CENTRAL_HEADER], local_header[SIZEOF_LOCAL_HEADER];
+    uint64_t end = dir->offset + dir->size;
+    uint64_t central_name, local_name, extra, data;
+    struct zip_literal_member local = {0};
+
+    if (!zip_literal_read(fd, end, *cursor, central_header, sizeof(central_header)) ||
+        CENTRAL_HEADER_magic != ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_BEGIN)
+        return false;
+
+    central_name = *cursor + sizeof(central_header);
+    extra = central_name + CENTRAL_HEADER_flen;
+    *cursor = extra + CENTRAL_HEADER_extra_len + CENTRAL_HEADER_comment_len;
+    member->offset = CENTRAL_HEADER_off;
+    member->compressed = CENTRAL_HEADER_csize;
+    member->expanded = CENTRAL_HEADER_usize;
+    member->crc = CENTRAL_HEADER_crc32;
+    member->flags = CENTRAL_HEADER_flags;
+    member->method = CENTRAL_HEADER_method;
+    member->disk = CENTRAL_HEADER_disk_num;
+
+    if (*cursor > end ||
+        !zip_literal_extra(fd, extra, extra + CENTRAL_HEADER_extra_len, member) ||
+        member->disk || (member->flags & ~ZIP_LITERAL_FLAGS) ||
+        (member->method != 0 && member->method != 8) ||
+        member->offset != expected_local ||
+        !zip_literal_read(fd, dir->offset, member->offset, local_header, sizeof(local_header)) ||
+        LOCAL_HEADER_magic != ZIP_MAGIC_LOCAL_FILE_HEADER ||
+        LOCAL_HEADER_method != member->method || LOCAL_HEADER_flags != member->flags ||
+        LOCAL_HEADER_flen != CENTRAL_HEADER_flen)
+        return false;
+
+    local_name = member->offset + sizeof(local_header);
+    extra = local_name + LOCAL_HEADER_flen;
+    data = extra + LOCAL_HEADER_elen;
+    local.compressed = LOCAL_HEADER_csize;
+    local.expanded = LOCAL_HEADER_usize;
+    local.crc = LOCAL_HEADER_crc32;
+
+    if (!zip_literal_contains(dir->offset, data, member->compressed) ||
+        !zip_literal_extra(fd, extra, data, &local) ||
+        !zip_literal_names_match(fd, end, local_name, central_name, LOCAL_HEADER_flen))
+        return false;
+
+    if ((!(member->flags & ZIP_DESCRIPTOR_FLAG) || local.compressed) &&
+        local.compressed != member->compressed)
+        return false;
+    if ((!(member->flags & ZIP_DESCRIPTOR_FLAG) || local.expanded) &&
+        local.expanded != member->expanded)
+        return false;
+    if ((!(member->flags & ZIP_DESCRIPTOR_FLAG) || local.crc) && local.crc != member->crc)
+        return false;
+
+    member->offset = data;
+    member->zip64_sizes |= local.zip64_sizes;
+    return true;
+}
+
+static bool zip_literal_descriptor(int fd, uint64_t limit, const struct zip_literal_member *member,
+                                   uint64_t *end)
+{
+    uint8_t desc[20], signature[4];
+    size_t length = member->zip64_sizes ? 20 : 12, skip;
+
+    for (skip = 0; skip <= sizeof(signature); skip += sizeof(signature)) {
+        uint64_t offset = *end + skip;
+        uint64_t compressed, expanded;
+        if (skip && (!zip_literal_read(fd, limit, *end, signature, sizeof(signature)) ||
+                     (uint32_t)cli_readint32(signature) != ZIP_MAGIC_FILE_BEGIN_SPLIT_OR_SPANNED))
+            return false;
+        if (!zip_literal_read(fd, limit, offset, desc, length) ||
+            (uint32_t)cli_readint32(desc) != member->crc)
+            continue;
+        if (member->zip64_sizes) {
+            compressed = (uint64_t)cli_readint64(desc + 4);
+            expanded = (uint64_t)cli_readint64(desc + 12);
+        } else {
+            compressed = (uint32_t)cli_readint32(desc + 4);
+            expanded = (uint32_t)cli_readint32(desc + 8);
+        }
+        if (compressed == member->compressed && expanded == member->expanded) {
+            *end = offset + length;
+            return true;
+        }
+    }
+    return false;
+}
+
+static cl_error_t zip_literal_stream(int fd, const struct zip_literal_member *member,
+                                     uint8_t *input, uint8_t *output,
+                                     zip_literal_cb inspect, void *context)
+{
+    z_stream z = {0};
+    uint64_t offset = member->offset;
+    const uint64_t end = offset + member->compressed;
+    uint64_t expanded = 0;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    bool deflate = member->method == 8;
+    int result = Z_OK;
+    cl_error_t ret = inspect(NULL, 0, true, context);
+
+    if (ret != CL_SUCCESS)
+        return ret;
+    if (!deflate && member->compressed != member->expanded)
+        return CL_EFORMAT;
+    if (deflate && inflateInit2(&z, -MAX_WBITS) != Z_OK)
+        return CL_EUNPACK;
+
+    do {
+        size_t count;
+        const uint8_t *bytes;
+        if (!z.avail_in && offset < end) {
+            size_t read = MIN(end - offset, ZIP_LITERAL_CHUNK);
+            if (!zip_literal_read(fd, end, offset, input, read)) {
+                ret = CL_EREAD;
+                goto done;
+            }
+            offset += read;
+            z.next_in = input;
+            z.avail_in = (uInt)read;
+        }
+
+        if (deflate) {
+            z.next_out = output;
+            z.avail_out = ZIP_LITERAL_CHUNK;
+            result = inflate(&z, Z_NO_FLUSH);
+            if (result != Z_OK && result != Z_STREAM_END) {
+                ret = CL_EUNPACK;
+                goto done;
+            }
+            bytes = output;
+            count = ZIP_LITERAL_CHUNK - z.avail_out;
+        } else {
+            bytes = input;
+            count = z.avail_in;
+            z.avail_in = 0;
+        }
+        if (count > member->expanded - expanded) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
+        crc = crc32(crc, bytes, (uInt)count);
+        expanded += count;
+        ret = inspect(bytes, count, false, context);
+        if (ret != CL_SUCCESS)
+            goto done;
+    } while (deflate ? result != Z_STREAM_END : offset != end);
+
+    if (offset != end || z.avail_in || expanded != member->expanded || crc != member->crc)
+        ret = CL_EFORMAT;
+
+done:
+    if (deflate)
+        inflateEnd(&z);
+    return ret;
+}
+
+cl_error_t cli_unzip_literal(int fd, uint64_t size, uint64_t max_bytes, uint32_t max_members,
+                             zip_literal_cb inspect, void *context)
+{
+    struct zip_literal_directory dir;
+    uint64_t cursor, local_end = 0, expanded = 0, i;
+    uint8_t *buffers;
+    cl_error_t ret = zip_literal_directory(fd, size, &dir);
+
+    if (ret != CL_SUCCESS)
+        return ret;
+    if (dir.count > ZIP_LITERAL_MEMBER_LIMIT || (max_members && dir.count > max_members))
+        return CL_EMAXFILES;
+
+    buffers = malloc(2 * ZIP_LITERAL_CHUNK);
+    if (!buffers)
+        return CL_EMEM;
+
+    cursor = dir.offset;
+    for (i = 0; i < dir.count; i++) {
+        struct zip_literal_member member;
+        if (!zip_literal_member(fd, &dir, &cursor, local_end, &member)) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
+        local_end = member.offset + member.compressed;
+        if ((member.flags & ZIP_DESCRIPTOR_FLAG) &&
+            !zip_literal_descriptor(fd, dir.offset, &member, &local_end)) {
+            ret = CL_EFORMAT;
+            goto done;
+        }
+        if (member.expanded > max_bytes - expanded) {
+            ret = CL_EMAXSIZE;
+            goto done;
+        }
+
+        ret = zip_literal_stream(fd, &member, buffers, buffers + ZIP_LITERAL_CHUNK, inspect, context);
+        if (ret != CL_SUCCESS)
+            goto done;
+        expanded += member.expanded;
+        cli_dbgmsg("ZIP literal member " STDu64 " verified: " STDu64 " bytes, CRC32 %08x\n",
+                   i + 1, member.expanded, member.crc);
+    }
+
+    /* Every local record must be referenced once, in physical order. */
+    if (local_end != dir.offset || cursor != dir.offset + dir.size)
+        ret = CL_EFORMAT;
+
+done:
+    free(buffers);
+    return ret;
+}
+
+#endif

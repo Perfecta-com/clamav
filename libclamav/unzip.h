@@ -81,6 +81,13 @@
 typedef cl_error_t (*zip_cb)(int fd, const char *filepath, cli_ctx *ctx, const char *name, uint32_t attributes);
 #define zip_scan_cb cli_magic_scan_desc
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+/* Callbacks get a new-member notification before the first payload chunk. */
+typedef cl_error_t (*zip_literal_cb)(const uint8_t *data, size_t length, bool new_member, void *context);
+cl_error_t cli_unzip_literal(int fd, uint64_t size, uint64_t max_bytes, uint32_t max_members,
+                             zip_literal_cb inspect, void *context);
+#endif
+
 #define MAX_ZIP_REQUESTS 10
 
 /**

@@ -194,6 +194,7 @@ struct cl_scan_options {
 #define CL_SCAN_GENERAL_STORE_EXTRA_HASHES          0x80 /** when collect-metadata enabled: calculate and store each type of supported file hash */
 
 #define CL_SCAN_GENERAL_RAW_LITERAL                 0x100 /** Scan a regular file as raw bytes with CL_DB_RAW_LITERAL. */
+#define CL_SCAN_GENERAL_RAW_ZIP                     0x200 /** Scan ZIP/ZIP64 member bytes with CL_DB_RAW_LITERAL. */
 
 /* parsing capabilities options */
 #define CL_SCAN_PARSE_ARCHIVE                       0x1
@@ -1463,6 +1464,11 @@ extern cl_error_t cl_scandesc_callback(
  * to the engine's scan size and time budgets. It matches literal bytes without
  * parsing the file or consulting the clean cache. Other scan flags, hints and
  * hash/type outputs are incompatible with this mode.
+ *
+ * CL_SCAN_GENERAL_RAW_ZIP has the same database and platform requirements.
+ * It scans stored or deflated members of a single-volume ZIP/ZIP64 archive
+ * with an aggregate expanded-byte budget, exact length and CRC validation,
+ * and no recursive parsing. Unsupported or incomplete archives return an error.
  *
  * @param desc               File descriptor of an open file. The caller must provide this or the map.
  * @param filename           (Optional) Filepath of the open file descriptor or file map.
