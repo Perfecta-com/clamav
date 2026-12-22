@@ -168,7 +168,9 @@ class TC(testcase.TestCase):
         self.assertIsNotNone(maxpatlen)
         ends = reclaim_release_ends(size, int(maxpatlen.group(1)), mmap.PAGESIZE)
         self.assertGreaterEqual(len(ends), 2, ends)
-        # Straddle two release boundaries and check the final partial batch.
+        # Place markers across the offsets where two releases end, and in the
+        # final partial batch. Each is matched before its pages are released,
+        # so this does not test matching after a release.
         straddling = [end - len(self.marker) // 2 for end in ends[:2]]
         for offset in (*straddling, size - len(self.marker)):
             with self.subTest(offset=offset):
