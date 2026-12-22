@@ -79,10 +79,6 @@ pthread_mutex_t fmap_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define fmap_unlock
 #endif
 
-#ifndef MADV_DONTFORK
-#define MADV_DONTFORK 0
-#endif
-
 #define fmap_bitmap (m->bitmap)
 
 static inline uint64_t fmap_align_items(uint64_t sz, uint64_t al);
@@ -446,10 +442,6 @@ cl_fmap_t *fmap_open_handle(void *handle, size_t offset, size_t len,
                                       -1,
                                       0)) == MAP_FAILED) {
             m->data = NULL;
-        } else {
-#if HAVE_MADVISE
-            madvise((void *)m->data, mapsz, MADV_RANDOM | MADV_DONTFORK);
-#endif /* madvise */
         }
         fmap_unlock;
     }
