@@ -1,5 +1,7 @@
 # Copyright (C) 2026 George Zoulias
 
+import mmap
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -8,6 +10,22 @@ import zipfile
 
 sys.path.append('../unit_tests')
 import testcase
+
+
+def reclaim_release_ends(size, maxpatlen, page):
+    """Return where mid-file page releases end, following cli_scan_fmap()."""
+    scanbuff = 131072  # SCANBUFF
+    batch = 8 * 1024 * 1024  # reclaim batch size
+    ends = []
+    offset = released = 0
+    while offset + scanbuff < size:
+        consumed = offset + scanbuff - maxpatlen
+        consumed -= consumed % page
+        if consumed - released >= batch:
+            ends.append(consumed)
+            released = consumed
+        offset += scanbuff - maxpatlen
+    return ends
 
 
 class TC(testcase.TestCase):
@@ -135,21 +153,30 @@ class TC(testcase.TestCase):
         with path.open('wb') as stream:
             for _ in range(17):
                 stream.write(block)
-        result = self.scan(path, '--large-files', '--max-scansize=256M')
-        self.assertEqual(result.ec, 0, result)
-        # Check two reclaim boundaries and the final partial batch. The
-        # unrestricted signature permits all three marker placements.
+        # The unrestricted signature permits every marker placement.
         database = Path('reclaim.ndb')
         database.write_text(f'ReclaimBoundary:0:*:{self.marker.hex()}\n', encoding='ascii')
-        for offset in (8 * 1024 * 1024 - 2, 16 * 1024 * 1024 - 2, size - len(self.marker)):
+        args = ' '.join(shlex.quote(str(value)) for value in
+                        ('-d', database, '--large-files', '--max-scansize=256M', path))
+        result = self.execute_command(
+            f'{self.valgrind} {self.valgrind_args} {self.clamscan} --no-summary --debug {args}'
+        )
+        self.assertEqual(result.ec, 0, result)
+        # The scan step depends on the longest loaded pattern, including the
+        # built-in file type signatures, and releases end on a page boundary.
+        maxpatlen = re.search(r'GENERIC: .* maxpatlen (\d+)', result.err + result.out)
+        self.assertIsNotNone(maxpatlen)
+        ends = reclaim_release_ends(size, int(maxpatlen.group(1)), mmap.PAGESIZE)
+        self.assertGreaterEqual(len(ends), 2, ends)
+        # Straddle two release boundaries and check the final partial batch.
+        straddling = [end - len(self.marker) // 2 for end in ends[:2]]
+        for offset in (*straddling, size - len(self.marker)):
             with self.subTest(offset=offset):
                 with path.open('r+b') as stream:
                     stream.seek(offset)
                     previous = stream.read(len(self.marker))
                     stream.seek(offset)
                     stream.write(self.marker)
-                args = ' '.join(shlex.quote(str(value)) for value in
-                                ('-d', database, '--large-files', '--max-scansize=256M', path))
                 result = self.execute_command(
                     f'{self.valgrind} {self.valgrind_args} {self.clamscan} --no-summary {args}'
                 )
