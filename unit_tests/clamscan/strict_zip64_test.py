@@ -128,6 +128,37 @@ class TC(testcase.TestCase):
         self.assertIn('Scanned files: 2', result.out)
         self.assertIn('Data scanned: 2.00 KiB', result.out)
 
+    def test_snapshot_reclaim_preserves_boundary_and_eof_matches(self):
+        path = Path('reclaim-boundary.bin')
+        size = 17 * 1024 * 1024
+        block = bytes(range(256)) * 4096
+        with path.open('wb') as stream:
+            for _ in range(17):
+                stream.write(block)
+        result = self.scan(path, '--large-files', '--max-scansize=256M')
+        self.assertEqual(result.ec, 0, result)
+        # Check two reclaim boundaries and the final partial batch. The
+        # unrestricted signature permits all three marker placements.
+        database = Path('reclaim.ndb')
+        database.write_text(f'ReclaimBoundary:0:*:{self.marker.hex()}\n', encoding='ascii')
+        for offset in (8 * 1024 * 1024 - 2, 16 * 1024 * 1024 - 2, size - len(self.marker)):
+            with self.subTest(offset=offset):
+                with path.open('r+b') as stream:
+                    stream.seek(offset)
+                    previous = stream.read(len(self.marker))
+                    stream.seek(offset)
+                    stream.write(self.marker)
+                args = ' '.join(shlex.quote(str(value)) for value in
+                                ('-d', database, '--large-files', '--max-scansize=256M', path))
+                result = self.execute_command(
+                    f'{self.valgrind} {self.valgrind_args} {self.clamscan} --no-summary {args}'
+                )
+                self.assertEqual(result.ec, 1, result)
+                self.assertIn('ReclaimBoundary.UNOFFICIAL FOUND', result.out)
+                with path.open('r+b') as stream:
+                    stream.seek(offset)
+                    stream.write(previous)
+
     def test_normalization_limit_is_not_a_clean_result(self):
         path = Path('plain.txt')
         path.write_bytes(b'Harmless plain text.\n' * 100)

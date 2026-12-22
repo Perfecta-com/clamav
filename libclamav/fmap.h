@@ -103,6 +103,11 @@ struct cl_fmap {
     uint64_t file_backed_started_us;
 };
 
+/* Advise away whole pages in a consumed range of a private, stable snapshot.
+ * This never invalidates pointers or changes the scan's logical byte budget.
+ * Other map types and platforms without advisory support are unchanged. */
+void fmap_release_snapshot_pages(fmap_t *map, size_t at, size_t length);
+
 #if defined(C_LINUX) || defined(C_DARWIN)
 fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *name,
                        const char *path, uint32_t max_millis, uint64_t deadline_us, cl_error_t *status);

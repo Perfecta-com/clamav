@@ -1082,6 +1082,113 @@ START_TEST(test_cl_scanmap_callback_mem_allscan)
 END_TEST
 #endif
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+START_TEST(test_snapshot_release_preserves_data)
+{
+    int fd;
+    char *name = NULL;
+    cl_error_t status;
+    size_t page = (size_t)cli_getpagesize(), size = 4 * page, i;
+    unsigned char *data = malloc(size);
+    unsigned char expected_hash[32], *actual_hash = NULL;
+    unsigned int hash_length = 0;
+    fmap_t *map, *nested, *memory;
+
+    ck_assert_ptr_nonnull(data);
+    for (i = 0; i < size; i++)
+        data[i] = (unsigned char)(i % 251);
+    ck_assert_int_eq(cli_gentempfd(tmpdir, &name, &fd), CL_SUCCESS);
+    ck_assert_uint_eq(cli_writen(fd, data, size), size);
+    map = fmap_snapshot(fd, size, tmpdir, NULL, NULL, 0, 0, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(map);
+    /* A later source truncation must not affect the released snapshot. */
+    ck_assert_int_eq(ftruncate(fd, 0), 0);
+    close(fd);
+    cli_unlink(name);
+    free(name);
+
+    nested = fmap_duplicate(map, 1, 2 * page + 1, NULL);
+    ck_assert_ptr_nonnull(nested);
+    ck_assert_int_eq(memcmp(fmap_need_off_once(nested, 0, nested->len), data + 1, nested->len), 0);
+    fmap_release_snapshot_pages(nested, 0, nested->len);
+    ck_assert_int_eq(memcmp(fmap_need_off_once(nested, 0, nested->len), data + 1, nested->len), 0);
+    free_duplicate_fmap(nested);
+
+    fmap_release_snapshot_pages(map, SIZE_MAX, SIZE_MAX);
+    fmap_release_snapshot_pages(map, 1, SIZE_MAX);
+    fmap_release_snapshot_pages(map, 0, 0);
+    fmap_release_snapshot_pages(map, size - 1, 1);
+    fmap_release_snapshot_pages(map, 0, size);
+    ck_assert_int_eq(memcmp(fmap_need_off_once(map, 0, size), data, size), 0);
+    ck_assert_ptr_nonnull(cl_hash_data("sha256", data, size, expected_hash, &hash_length));
+    ck_assert_uint_eq(hash_length, sizeof(expected_hash));
+    ck_assert_int_eq(fmap_get_hash(map, &actual_hash, CLI_HASH_SHA2_256), CL_SUCCESS);
+    ck_assert_ptr_nonnull(actual_hash);
+    ck_assert_int_eq(memcmp(actual_hash, expected_hash, sizeof(expected_hash)), 0);
+    fmap_free(map);
+
+    /* Ordinary caller-owned memory must never be discarded. */
+    memory = fmap_open_memory(data, size, NULL);
+    ck_assert_ptr_nonnull(memory);
+    fmap_release_snapshot_pages(memory, 0, size);
+    for (i = 0; i < size; i++)
+        ck_assert_uint_eq(data[i], i % 251);
+    fmap_free(memory);
+    free(data);
+}
+END_TEST
+#endif
+
+#if defined(C_LINUX) && HAVE_MADVISE && defined(MADV_DONTNEED)
+static size_t snapshot_resident_bytes(void)
+{
+    unsigned long total, resident;
+    FILE *statm = fopen("/proc/self/statm", "r");
+    ck_assert_ptr_nonnull(statm);
+    ck_assert_int_eq(fscanf(statm, "%lu %lu", &total, &resident), 2);
+    fclose(statm);
+    return resident * (size_t)cli_getpagesize();
+}
+
+START_TEST(test_snapshot_release_reduces_residency)
+{
+    const size_t size = 64 * 1024 * 1024;
+    size_t page = (size_t)cli_getpagesize(), before, after, i;
+    unsigned char *block = malloc(page);
+    volatile unsigned char checksum = 0;
+    int fd;
+    char *name = NULL;
+    cl_error_t status;
+    fmap_t *map;
+
+    ck_assert_ptr_nonnull(block);
+    memset(block, 7, page);
+    ck_assert_int_eq(cli_gentempfd(tmpdir, &name, &fd), CL_SUCCESS);
+    for (i = 0; i < size; i += page)
+        ck_assert_uint_eq(cli_writen(fd, block, page), page);
+    free(block);
+    map = fmap_snapshot(fd, size, tmpdir, NULL, NULL, 0, 0, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(map);
+    close(fd);
+    cli_unlink(name);
+    free(name);
+    for (i = 0; i < size; i += page)
+        checksum ^= *(const volatile unsigned char *)fmap_need_off_once(map, i, 1);
+    before = snapshot_resident_bytes();
+    fmap_release_snapshot_pages(map, 0, size);
+    after = snapshot_resident_bytes();
+    ck_assert_msg(before >= after && before - after >= size / 2,
+                  "Consumed snapshot remained resident: before=%zu after=%zu", before, after);
+    /* Re-reading must fault the original bytes back in without losing data. */
+    ck_assert_uint_eq(*(const unsigned char *)fmap_need_off_once(map, size - 1, 1), 7);
+    (void)checksum;
+    fmap_free(map);
+}
+END_TEST
+#endif
+
 START_TEST(test_fmap_duplicate)
 {
     cl_fmap_t *map;
@@ -1660,6 +1767,12 @@ static Suite *test_cl_suite(void)
     tcase_add_loop_test(tc_cl_scan, test_cl_scanmap_callback_mem_allscan, 0, expect);
 #endif
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate, 0, expect);
+#if defined(C_LINUX) || defined(C_DARWIN)
+    tcase_add_test(tc_cl, test_snapshot_release_preserves_data);
+#endif
+#if defined(C_LINUX) && HAVE_MADVISE && defined(MADV_DONTNEED)
+    tcase_add_test(tc_cl, test_snapshot_release_reduces_residency);
+#endif
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate_out_of_bounds, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_fmap_assorted_api, 0, expect);
 

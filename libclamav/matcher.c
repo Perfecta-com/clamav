@@ -1149,7 +1149,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
 
     unsigned int i = 0, j = 0;
     uint32_t maxpatlen, bytes;
-    size_t offset = 0;
+    size_t offset = 0, release_attempted = 0;
 
     struct cli_ac_data generic_ac_data;
     bool gdata_initialized = false;
@@ -1423,6 +1423,24 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
                         }
                     }
                 }
+            }
+        }
+
+        /* Release consumed snapshot pages in batches. Keep the next chunk's
+         * overlap available, and preserve contiguous addresses for parsers and
+         * PCRE: the immutable backing can refault on any later access. */
+        if (ctx->fmap->file_backed_length && ctx->fmap->pgsz) {
+            size_t consumed = offset + bytes;
+            if (bytes == SCANBUFF)
+                consumed -= maxpatlen;
+            consumed += ctx->fmap->nested_offset;
+            consumed -= consumed % ctx->fmap->pgsz;
+            consumed = consumed >= ctx->fmap->nested_offset ? consumed - ctx->fmap->nested_offset : 0;
+            if (consumed >= release_attempted &&
+                (consumed - release_attempted >= 8 * 1024 * 1024 || bytes < SCANBUFF)) {
+                fmap_release_snapshot_pages(ctx->fmap, release_attempted, consumed - release_attempted);
+                /* Do not retry failed optional advice for every scan buffer. */
+                release_attempted = consumed;
             }
         }
 

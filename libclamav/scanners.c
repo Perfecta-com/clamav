@@ -2723,7 +2723,7 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
 
     /* If there's a relative offset in target_ac_root or triggered bytecodes, normalize to file.*/
     if (normalize_to_file) {
-        size_t map_off = 0;
+        size_t map_off = 0, release_attempted = 0;
         while (map_off < map->len) {
             size_t written;
             if (strict && (ret = cli_checktimelimit(ctx)) != CL_SUCCESS)
@@ -2743,6 +2743,10 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
                 goto done;
             }
             text_normalize_reset(&state);
+            if (map_off - release_attempted >= 8 * 1024 * 1024 || map_off == map->len) {
+                fmap_release_snapshot_pages(map, release_attempted, map_off - release_attempted);
+                release_attempted = map_off;
+            }
         }
 
         /* Temporarily store the normalized file map in the context. */

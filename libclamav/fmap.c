@@ -1078,6 +1078,43 @@ done:
 }
 #endif
 
+void fmap_release_snapshot_pages(fmap_t *map, size_t at, size_t length)
+{
+#if (defined(C_LINUX) || defined(C_DARWIN)) && HAVE_MADVISE && defined(MADV_DONTNEED)
+    size_t begin, end, remainder, page_size;
+
+    /* Caller memory may be writable anonymous memory. Only the immutable,
+     * scanner-owned file mapping is safe to discard and subsequently refault. */
+    if (!map || !map->file_backed_length || !map->pgsz ||
+        map->pgsz > SIZE_MAX || at > map->len || length > map->len - at ||
+        map->nested_offset > map->file_backed_length ||
+        at > map->file_backed_length - map->nested_offset)
+        return;
+    begin = map->nested_offset + at;
+    if (length > map->file_backed_length - begin)
+        return;
+    end = begin + length;
+    page_size = (size_t)map->pgsz;
+    remainder = begin % page_size;
+    if (remainder) {
+        size_t padding = page_size - remainder;
+        if (padding > end - begin)
+            return;
+        begin += padding;
+    }
+    end -= end % page_size;
+    if (end > begin) {
+        /* Advice is optional: failure must not turn unread data into a clean
+         * result, change coverage, or prevent the normal scan from continuing. */
+        (void)madvise((char *)map->data + begin, end - begin, MADV_DONTNEED);
+    }
+#else
+    UNUSEDPARAM(map);
+    UNUSEDPARAM(at);
+    UNUSEDPARAM(length);
+#endif
+}
+
 static const void *mem_need(fmap_t *m, size_t at, size_t len, int lock)
 {
     UNUSEDPARAM(lock);
@@ -1400,6 +1437,9 @@ cl_error_t fmap_get_hash(fmap_t *map, unsigned char **hash, cli_hash_type_t type
                 }
             }
         }
+        /* The hash providers have consumed the chunk. Keep the immutable
+         * backing available for future passes without retaining its residency. */
+        fmap_release_snapshot_pages(map, at - readme, readme);
     }
 
     for (hash_type = CLI_HASH_MD5; hash_type < CLI_HASH_AVAIL_TYPES; hash_type++) {
