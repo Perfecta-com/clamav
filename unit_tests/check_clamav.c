@@ -35,6 +35,7 @@
 #include "version.h"
 #include "dsig.h"
 #include "fpu.h"
+#include "textnorm.h"
 #include "entconv.h"
 #include "actions.h"
 
@@ -1200,6 +1201,39 @@ END_TEST
 
 static int failing_release_calls;
 
+#define RECORDED_ADVICE_MAX 256
+static struct {
+    char *address;
+    size_t length;
+} recorded_advice[RECORDED_ADVICE_MAX];
+static size_t recorded_advice_count;
+
+static int recording_release_advice(void *address, size_t length, int advice)
+{
+    if (recorded_advice_count < RECORDED_ADVICE_MAX) {
+        recorded_advice[recorded_advice_count].address = address;
+        recorded_advice[recorded_advice_count].length  = length;
+    }
+    recorded_advice_count++;
+    return madvise(address, length, advice);
+}
+
+/* The advice override is process-wide, and with CK_FORK=no tests share a
+ * process, so clear it around every test even when one has failed. */
+static void release_setup(void)
+{
+    fmap_set_release_advice_for_test(NULL);
+    recorded_advice_count = 0;
+    failing_release_calls = 0;
+    cl_setup();
+}
+
+static void release_teardown(void)
+{
+    fmap_set_release_advice_for_test(NULL);
+    cl_teardown();
+}
+
 static int failing_release_advice(void *address, size_t length, int advice)
 {
     UNUSEDPARAM(address);
@@ -1248,17 +1282,15 @@ static fmap_t *release_test_snapshot(const unsigned char *data)
     return map;
 }
 
-static struct cl_engine *release_test_engine(void)
+static struct cl_engine *release_test_load(const char *filename, const char *signature)
 {
-    static const char signature[] =
-        "ReleaseReread;Engine:81-255,Target:0;0&1;72656c656173652d74726967676572;0/PCRE-ONLY-[0-9]{6}/\n";
     struct cl_engine *engine;
     unsigned int signatures = 0;
     char path[1024];
     FILE *database;
 
     ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
-    snprintf(path, sizeof(path), "%s/release-reread.ldb", tmpdir);
+    snprintf(path, sizeof(path), "%s/%s", tmpdir, filename);
     database = fopen(path, "w");
     ck_assert_ptr_nonnull(database);
     ck_assert_int_ge(fputs(signature, database), 0);
@@ -1270,6 +1302,12 @@ static struct cl_engine *release_test_engine(void)
     ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
     cli_unlink(path);
     return engine;
+}
+
+static struct cl_engine *release_test_engine(void)
+{
+    return release_test_load("release-reread.ldb",
+                             "ReleaseReread;Engine:81-255,Target:0;0&1;72656c656173652d74726967676572;0/PCRE-ONLY-[0-9]{6}/\n");
 }
 
 static cl_error_t release_test_scan(fmap_t *map, struct cl_engine *engine, const char **virname)
@@ -1325,8 +1363,10 @@ START_TEST(test_snapshot_release_rereads_original_bytes)
     free(actual_hex);
 
     fmap_release_snapshot_pages(map, 0, RELEASE_TEST_SIZE);
+    size_t successes = map->own_release_stats.successes;
     ck_assert_int_eq(release_test_scan(map, engine, &virname), CL_VIRUS);
     ck_assert_str_eq(virname, "ReleaseReread.UNOFFICIAL");
+    ck_assert_uint_gt(map->own_release_stats.successes, successes);
     ck_assert_uint_eq(map->own_release_stats.failures, 0);
 
     fmap_free(map);
@@ -1368,6 +1408,173 @@ START_TEST(test_snapshot_release_failure_is_counted_and_harmless)
     free(data);
 }
 END_TEST
+
+/* Release a range through a nested map and check the advice call it makes.
+ * Returns the number of calls, 0 when the range holds no whole page. */
+static size_t check_nested_release(fmap_t *map, fmap_t *nested, size_t at, size_t length)
+{
+    size_t page  = (size_t)cli_getpagesize();
+    char *base   = (char *)map->data;
+    size_t begin = nested->nested_offset + at, end = begin + length;
+    size_t first = (begin + page - 1) / page * page, last = end / page * page;
+
+    recorded_advice_count = 0;
+    fmap_release_snapshot_pages(nested, at, length);
+    if (first >= last) {
+        ck_assert_uint_eq(recorded_advice_count, 0);
+        return 0;
+    }
+    ck_assert_uint_eq(recorded_advice_count, 1);
+    ck_assert_ptr_eq(recorded_advice[0].address, base + first);
+    ck_assert_uint_eq(recorded_advice[0].length, last - first);
+    /* Page-aligned, non-empty, inside the snapshot and the requested range. */
+    ck_assert_uint_eq((uintptr_t)recorded_advice[0].address % page, 0);
+    ck_assert_uint_eq(recorded_advice[0].length % page, 0);
+    ck_assert_uint_gt(recorded_advice[0].length, 0);
+    ck_assert(recorded_advice[0].address >= base + begin);
+    ck_assert(recorded_advice[0].address + recorded_advice[0].length <= base + end);
+    ck_assert(recorded_advice[0].address + recorded_advice[0].length <= base + map->file_backed_length);
+    return 1;
+}
+
+START_TEST(test_snapshot_release_nested_ranges)
+{
+    unsigned char *data = release_test_data();
+    fmap_t *map         = release_test_snapshot(data);
+    size_t page         = (size_t)cli_getpagesize();
+    fmap_t *nested[2];
+    size_t i, calls = 0, skipped = 0;
+
+    /* Neither nested offset is page-aligned. */
+    nested[0] = fmap_duplicate(map, 3 * page + 100, 12 * page + 50, NULL);
+    ck_assert_ptr_nonnull(nested[0]);
+    nested[1] = fmap_duplicate(nested[0], page + 7, 6 * page, NULL);
+    ck_assert_ptr_nonnull(nested[1]);
+    fmap_set_release_advice_for_test(recording_release_advice);
+
+    for (i = 0; i < 2; i++) {
+        size_t len     = nested[i]->len;
+        size_t aligned = page - nested[i]->nested_offset % page; /* first page start */
+        const struct {
+            size_t at, length;
+        } ranges[] = {
+            {0, len},                    /* both edges unaligned */
+            {1, len - 1},                /* unaligned start */
+            {aligned, 2 * page},         /* both edges aligned */
+            {aligned, 2 * page + 1},     /* unaligned end */
+            {aligned - 1, 2 * page + 2}, /* one byte past each edge */
+            {aligned + 1, 2 * page - 2}, /* one byte inside each edge */
+            {aligned, page - 1},         /* one byte short of a page */
+            {10, page},                  /* a page long, but no whole page */
+            {len - page, page}};         /* the tail */
+        size_t j;
+
+        ck_assert_uint_gt(nested[i]->nested_offset % page, 0);
+        for (j = 0; j < sizeof(ranges) / sizeof(ranges[0]); j++) {
+            if (check_nested_release(map, nested[i], ranges[j].at, ranges[j].length))
+                calls++;
+            else
+                skipped++;
+        }
+        /* A range beyond the nested map is refused. */
+        recorded_advice_count = 0;
+        fmap_release_snapshot_pages(nested[i], 0, len + 1);
+        fmap_release_snapshot_pages(nested[i], len + 1, 0);
+        ck_assert_uint_eq(recorded_advice_count, 0);
+        ck_assert_int_eq(memcmp(fmap_need_off_once(nested[i], 0, len), data + nested[i]->nested_offset, len), 0);
+    }
+    ck_assert_uint_gt(calls, 0);
+    ck_assert_uint_gt(skipped, 0);
+
+    free_duplicate_fmap(nested[1]);
+    free_duplicate_fmap(nested[0]);
+    fmap_free(map);
+    free(data);
+}
+END_TEST
+
+/* Fails if the hash pass stops releasing what it has hashed. */
+START_TEST(test_snapshot_release_hash_pass)
+{
+    const size_t chunk  = 10 * 1024 * 1024;
+    unsigned char *data = release_test_data();
+    fmap_t *map         = release_test_snapshot(data);
+    char *hash          = NULL;
+    size_t i;
+
+    fmap_set_release_advice_for_test(recording_release_advice);
+    ck_assert_int_eq(cl_fmap_get_hash(map, "sha2-256", &hash), CL_SUCCESS);
+    ck_assert_uint_eq(recorded_advice_count, RELEASE_TEST_SIZE / chunk);
+    for (i = 0; i < recorded_advice_count; i++) {
+        ck_assert_ptr_eq(recorded_advice[i].address, (char *)map->data + i * chunk);
+        ck_assert_uint_eq(recorded_advice[i].length, chunk);
+    }
+    free(hash);
+    fmap_free(map);
+    free(data);
+}
+END_TEST
+
+/* Fails if script normalisation stops releasing the input it has consumed. */
+START_TEST(test_snapshot_release_script_normalisation)
+{
+    static const char tail[] = "NORMALIZED-TAIL";
+    const size_t tail_length = sizeof(tail) - 1;
+    const size_t size        = 18 * 1024 * 1024;
+    const size_t batch       = 8 * 1024 * 1024;
+    /* cli_scanscript reads SCANBUFF plus the longest text signature per step. */
+    const size_t step = SCANBUFF + tail_length;
+    size_t page       = (size_t)cli_getpagesize();
+    size_t position, released = 0, expected = 0, i;
+    unsigned char *data      = malloc(size);
+    struct cl_engine *engine = release_test_load("release-text.ndb",
+                                                 "NormalizedTail:7:EOF-15:6e6f726d616c697a65642d7461696c\n");
+    const char *virname      = NULL;
+    fmap_t *map;
+    char *name = NULL;
+    cl_error_t status;
+    int fd;
+
+    ck_assert_ptr_nonnull(data);
+    memset(data, 'A', size);
+    memcpy(data + size - tail_length, tail, tail_length);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_SCRIPTNORMALIZE, 2 * (long long)size), CL_SUCCESS);
+    ck_assert_int_eq(cli_gentempfd(tmpdir, &name, &fd), CL_SUCCESS);
+    ck_assert_uint_eq(cli_writen(fd, data, size), size);
+    map = fmap_snapshot(fd, size, tmpdir, NULL, NULL, 0, 0, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    close(fd);
+    cli_unlink(name);
+    free(name);
+
+    fmap_set_release_advice_for_test(recording_release_advice);
+    ck_assert_int_eq(release_test_scan(map, engine, &virname), CL_VIRUS);
+    ck_assert_str_eq(virname, "NormalizedTail.UNOFFICIAL");
+    ck_assert_uint_le(recorded_advice_count, RECORDED_ADVICE_MAX);
+
+    /* Each normalisation release must be among the calls made on the input. */
+    for (position = 0; position < size;) {
+        position += MIN(step, size - position);
+        if (position - released >= batch || position == size) {
+            size_t first = (released + page - 1) / page * page, last = position / page * page;
+            int found = 0;
+
+            for (i = 0; i < recorded_advice_count; i++) {
+                if (recorded_advice[i].address == (char *)map->data + first && recorded_advice[i].length == last - first)
+                    found = 1;
+            }
+            ck_assert_msg(found, "normalisation did not release input %zu-%zu", first, last);
+            released = position;
+            expected++;
+        }
+    }
+    ck_assert_uint_eq(expected, 3);
+
+    fmap_free(map);
+    cl_engine_free(engine);
+    free(data);
+}
+END_TEST
 #endif
 
 /* The release tests that registration below actually added. */
@@ -1375,6 +1582,9 @@ END_TEST
 #define RELEASE_TEST_REREAD 2u
 #define RELEASE_TEST_FAILURE 4u
 #define RELEASE_TEST_RESIDENCY 8u
+#define RELEASE_TEST_NESTED 16u
+#define RELEASE_TEST_HASH 32u
+#define RELEASE_TEST_NORMALIZE 64u
 static unsigned int registered_release_tests;
 #define ADD_RELEASE_TEST(testcase, test, flag) \
     do {                                       \
@@ -1398,7 +1608,8 @@ START_TEST(test_page_release_tests_are_registered)
     unsigned int required = 0;
 
 #if defined(__linux__) || defined(__APPLE__)
-    required = RELEASE_TEST_DATA | RELEASE_TEST_REREAD | RELEASE_TEST_FAILURE;
+    required = RELEASE_TEST_DATA | RELEASE_TEST_REREAD | RELEASE_TEST_FAILURE |
+               RELEASE_TEST_NESTED | RELEASE_TEST_HASH | RELEASE_TEST_NORMALIZE;
 #endif
 #if defined(__linux__)
     required |= RELEASE_TEST_RESIDENCY;
@@ -1991,13 +2202,16 @@ static Suite *test_cl_suite(void)
 #endif
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate, 0, expect);
     suite_add_tcase(s, tc_release);
-    tcase_add_checked_fixture(tc_release, cl_setup, cl_teardown);
+    tcase_add_checked_fixture(tc_release, release_setup, release_teardown);
     tcase_add_test(tc_release, test_page_release_is_compiled_in);
     tcase_add_test(tc_release, test_page_release_tests_are_registered);
 #if defined(__linux__) || defined(__APPLE__)
     ADD_RELEASE_TEST(tc_release, test_snapshot_release_preserves_data, RELEASE_TEST_DATA);
     ADD_RELEASE_TEST(tc_release, test_snapshot_release_rereads_original_bytes, RELEASE_TEST_REREAD);
     ADD_RELEASE_TEST(tc_release, test_snapshot_release_failure_is_counted_and_harmless, RELEASE_TEST_FAILURE);
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_nested_ranges, RELEASE_TEST_NESTED);
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_hash_pass, RELEASE_TEST_HASH);
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_script_normalisation, RELEASE_TEST_NORMALIZE);
 #endif
 #if defined(__linux__)
     ADD_RELEASE_TEST(tc_release, test_snapshot_release_reduces_residency, RELEASE_TEST_RESIDENCY);
