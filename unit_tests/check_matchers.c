@@ -299,6 +299,37 @@ START_TEST(test_pcre_eof_position_beyond_32_bits)
 END_TEST
 #endif
 
+START_TEST(test_large_file_mode_is_explicit_and_survives_settings_copy)
+{
+    const uint64_t size = UINT64_C(50) * 1024 * 1024 * 1024;
+    struct cl_engine *engine = (struct cl_engine *)ctx.engine;
+    struct cl_engine *copy = cl_engine_new();
+    struct cl_settings *settings;
+
+    ck_assert_ptr_nonnull(copy);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_LARGE_FILES, NULL), 0);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_FILESIZE, size), CL_SUCCESS);
+    ck_assert_uint_eq(cl_engine_get_num(engine, CL_ENGINE_MAX_FILESIZE, NULL), INT_MAX - 2);
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if (sizeof(size_t) >= 8 && sizeof(off_t) >= 8) {
+        ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 1), CL_SUCCESS);
+        ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_FILESIZE, size), CL_SUCCESS);
+        ck_assert_uint_eq(cl_engine_get_num(engine, CL_ENGINE_MAX_FILESIZE, NULL), size);
+        ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_MAX_FILESIZE, size + 1), CL_EARG);
+        settings = cl_engine_settings_copy(engine);
+        ck_assert_ptr_nonnull(settings);
+        ck_assert_int_eq(cl_engine_settings_apply(copy, settings), CL_SUCCESS);
+        ck_assert_int_eq(cl_engine_get_num(copy, CL_ENGINE_LARGE_FILES, NULL), 1);
+        ck_assert_uint_eq(cl_engine_get_num(copy, CL_ENGINE_MAX_FILESIZE, NULL), size);
+        ck_assert_int_eq(cl_engine_settings_free(settings), CL_SUCCESS);
+        ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 0), CL_SUCCESS);
+        ck_assert_uint_eq(cl_engine_get_num(engine, CL_ENGINE_MAX_FILESIZE, NULL), INT_MAX - 2);
+    }
+#endif
+    cl_engine_free(copy);
+}
+END_TEST
+
 START_TEST(test_engine_settings_preserve_certificate_directory)
 {
     struct cl_engine *copy = cl_engine_new();
@@ -314,6 +345,69 @@ START_TEST(test_engine_settings_preserve_certificate_directory)
     ck_assert_str_eq(cl_engine_get_str(copy, CL_ENGINE_CVDCERTSDIR, &error), "test-certificates");
     ck_assert_int_eq(error, CL_SUCCESS);
     cl_engine_free(copy);
+}
+END_TEST
+
+START_TEST(test_signature_offset_operands_reject_overflow)
+{
+    const char *invalid[] = {"4294967344", "48,4294967296", "EOF-4294967296",
+                            "EP+4294967296", "S4294967296+1", "SL+4294967296",
+                            "4294967293,1", "4294967294", "99999999999999999999"};
+    uint32_t data[4], minimum, maximum;
+    unsigned int i;
+    for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        ck_assert_int_eq(cli_caloff(invalid[i], NULL, TARGET_PE, data, &minimum, &maximum), CL_EMALFDB);
+    ck_assert_int_eq(cli_caloff("EOF-4294967295", NULL, TARGET_PE, data, &minimum, &maximum), CL_SUCCESS);
+    ck_assert_uint_eq(data[1], UINT32_MAX);
+}
+END_TEST
+
+START_TEST(test_buffer_matcher_does_not_wrap_absolute_offsets)
+{
+    const unsigned char buffer[] = {0xde, 0xad, 0xbe, 0xef};
+    const uint64_t position = UINT64_C(4294967344);
+    struct cli_matcher *root = ctx.engine->root[0];
+    cl_fmap_t *map;
+
+    if (SIZE_MAX <= UINT32_MAX)
+        return;
+    root->ac_only = 1;
+    ck_assert_int_eq(cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.WideBuffer", "deadbeef", 0, 0, 0, "48", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_ac_buildtrie(root), CL_SUCCESS);
+    map = cl_fmap_open_memory(buffer, sizeof(buffer));
+    ck_assert_ptr_nonnull(map);
+    ctx.fmap = map;
+    ctx.recursion_stack[ctx.recursion_level].fmap = map;
+    ck_assert_int_eq(cli_scan_buff(buffer, sizeof(buffer), position, &ctx, CL_TYPE_ANY, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_scan_buff(buffer, sizeof(buffer), (uint32_t)position, &ctx, CL_TYPE_ANY, NULL), CL_VIRUS);
+    cl_fmap_close(map);
+    ctx.fmap = &thefmap;
+    ctx.recursion_stack[ctx.recursion_level].fmap = &thefmap;
+}
+END_TEST
+
+START_TEST(test_logical_match_counts_beyond_32_bits)
+{
+    struct cli_ac_data data;
+    const char *expression = "0>4294967295";
+    const char *sum = "(0|1)>4294967295";
+    uint64_t count = 0, ids = 0;
+
+    ck_assert_int_eq(cli_ac_initdata(&data, 0, 1, 0, CLI_DEFAULT_AC_TRACKLEN), CL_SUCCESS);
+    data.lsigcnt[0][0] = UINT32_MAX;
+    lsig_increment_subsig_match(&data, 0, 0);
+    ck_assert_uint_eq(data.lsigcnt[0][0], (uint64_t)UINT32_MAX + 1);
+    ck_assert_int_eq(cli_ac_chklsig(expression, expression + strlen(expression), data.lsigcnt[0], &count, &ids, 0), 1);
+    ck_assert_uint_eq(count, (uint64_t)UINT32_MAX + 1);
+    ck_assert_uint_eq(ids, 1);
+
+    data.lsigcnt[0][0] = UINT32_MAX;
+    data.lsigcnt[0][1] = 1;
+    count = ids = 0;
+    ck_assert_int_eq(cli_ac_chklsig(sum, sum + strlen(sum), data.lsigcnt[0], &count, &ids, 0), 1);
+    ck_assert_uint_eq(count, (uint64_t)UINT32_MAX + 1);
+    cli_ac_freedata(&data);
 }
 END_TEST
 
@@ -782,6 +876,24 @@ START_TEST(test_pcre_scanbuff)
 }
 END_TEST
 
+START_TEST(test_strict_pcre_limits_are_coverage_errors)
+{
+    const unsigned char subject[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    struct cli_matcher *root = ctx.engine->root[0];
+
+    ck_assert_int_eq(readdb_parse_ldb_subsignature(root, "Test.RegexBudget", PCRE_BYPASS "/(a+)+$/", "*", NULL, 0, 0, 0, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_build(root, 1, CLI_DEFAULT_PCRE_RECMATCH_LIMIT, NULL), CL_SUCCESS);
+    ctx.options->general |= CL_SCAN_GENERAL_STRICT_COVERAGE;
+#if PCRE2_MAJOR > 10 || (PCRE2_MAJOR == 10 && PCRE2_MINOR >= 30)
+    ck_assert_int_eq(cli_pcre_scanbuf(subject, sizeof(subject) - 1, NULL, NULL, root, NULL, NULL, &ctx), CL_EMAXSIZE);
+#else
+    ck_assert_int_eq(cli_pcre_scanbuf(subject, sizeof(subject) - 1, NULL, NULL, root, NULL, NULL, &ctx), CL_EARG);
+#endif
+    ctx.options->general &= ~CL_SCAN_GENERAL_STRICT_COVERAGE;
+    ck_assert_int_eq(cli_pcre_scanbuf(subject, sizeof(subject) - 1, NULL, NULL, root, NULL, NULL, &ctx), CL_SUCCESS);
+}
+END_TEST
+
 START_TEST(test_pcre_scanbuff_allscan)
 {
     struct cli_ac_data mdata;
@@ -884,6 +996,67 @@ static const void *matcher_unreadable_map(fmap_t *map, size_t at, size_t length,
     return NULL;
 }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+static const void *matcher_snapshot_partial_read(fmap_t *map, size_t at, size_t length, int lock)
+{
+    (void)length;
+    (void)lock;
+    return at == 0 ? map->data : NULL;
+}
+
+/* A deterministic subject supplied through the same bounded read interface
+ * used by file-backed fmaps. The optional large run exercises real snapshot
+ * writes and a 64-bit PCRE result without a second input copy on disk. */
+static const void *matcher_snapshot_generated_subject(fmap_t *map, size_t at, size_t length, int lock)
+{
+    unsigned char *buffer = (unsigned char *)map->data;
+    (void)lock;
+    if (length > 1024 * 1024 || at > map->len || length > map->len - at)
+        return NULL;
+    memset(buffer, 0, length);
+    if (at + length == map->len && length >= 4)
+        memcpy(buffer + length - 4, "TAIL", 4);
+    return buffer;
+}
+
+START_TEST(test_pcre_disk_snapshot_preserves_offsets_and_errors)
+{
+    const size_t length = getenv("CLAMAV_TEST_PCRE_50GB") ? UINT64_C(50000000000) : 8 * 1024 * 1024 + 4;
+    unsigned char *buffer = calloc(1024 * 1024, 1);
+    struct cli_matcher *root = ctx.engine->root[0];
+    struct cli_target_info target = {0};
+    struct cli_pcre_off offsets = {0};
+    struct cli_ac_result *result = NULL;
+    fmap_t source = {0};
+    cl_fmap_t *map = &source;
+
+    ck_assert_ptr_nonnull(buffer);
+    target.fsize = length;
+    map->data = buffer;
+    map->len = length;
+    map->need = matcher_snapshot_generated_subject;
+    ck_assert_int_eq(readdb_parse_ldb_subsignature(root, "Test.SnapshotTail", PCRE_BYPASS "/TAIL$/", "EOF-4", NULL, 0, 0, 0, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_build(root, CLI_DEFAULT_PCRE_MATCH_LIMIT, CLI_DEFAULT_PCRE_RECMATCH_LIMIT, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_recaloff(root, &offsets, &target, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_scan_fmap(map, NULL, &result, root, NULL, &offsets, NULL), CL_SUCCESS);
+    ck_assert_ptr_nonnull(result);
+    ck_assert_uint_eq(result->offset, length - 4);
+    if (getenv("CLAMAV_TEST_PCRE_50GB")) {
+        printf("PCRE disk subject verified: length=%zu match_offset=" STDu64 "\n", length, (uint64_t)result->offset);
+        fflush(stdout);
+    }
+    free(result);
+
+    map->need = matcher_snapshot_partial_read;
+    ck_assert_int_eq(cli_pcre_scan_fmap(map, NULL, NULL, root, NULL, &offsets, NULL), CL_EREAD);
+    root->pcre_metatable[0]->flags |= CLI_PCRE_DISABLED;
+    ck_assert_int_eq(cli_pcre_scan_fmap(map, NULL, NULL, root, NULL, &offsets, NULL), CL_SUCCESS);
+    cli_pcre_freeoff(&offsets);
+    free(buffer);
+}
+END_TEST
+#endif
+
 START_TEST(test_fmap_matcher_preserves_coverage_errors)
 {
     static const unsigned char buffer[] = "A harmless scan control with a regex";
@@ -958,12 +1131,21 @@ Suite *test_matchers_suite(void)
     tc_matchers = tcase_create("matchers");
     suite_add_tcase(s, tc_matchers);
     tcase_add_checked_fixture(tc_matchers, setup, teardown);
+    if (getenv("CLAMAV_TEST_PCRE_50GB"))
+        tcase_set_timeout(tc_matchers, 1800);
     tcase_add_test(tc_matchers, test_hash_matcher_exact_size_does_not_narrow_file_length);
     tcase_add_test(tc_matchers, test_fmap_matcher_counts_overlap_once);
     tcase_add_test(tc_matchers, test_fmap_matcher_preserves_coverage_errors);
+#if defined(C_LINUX) || defined(C_DARWIN)
+    tcase_add_test(tc_matchers, test_pcre_disk_snapshot_preserves_offsets_and_errors);
+#endif
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
+    tcase_add_test(tc_matchers, test_logical_match_counts_beyond_32_bits);
+    tcase_add_test(tc_matchers, test_buffer_matcher_does_not_wrap_absolute_offsets);
+    tcase_add_test(tc_matchers, test_signature_offset_operands_reject_overflow);
     tcase_add_test(tc_matchers, test_engine_settings_preserve_certificate_directory);
+    tcase_add_test(tc_matchers, test_large_file_mode_is_explicit_and_survives_settings_copy);
     tcase_add_loop_test(tc_matchers, test_ac_multipart_offsets_beyond_32_bits, 0, 2);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
@@ -978,6 +1160,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_pcre_scanbuff_allscan);
+    tcase_add_test(tc_matchers, test_strict_pcre_limits_are_coverage_errors);
 
     tc_hex_negation = tcase_create("hex negation");
     suite_add_tcase(s, tc_hex_negation);

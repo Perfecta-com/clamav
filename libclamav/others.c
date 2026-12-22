@@ -642,21 +642,40 @@ cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field fiel
             engine->maxscansize = num;
             break;
         case CL_ENGINE_MAX_FILESIZE:
-            /* We have a limit of around 2GB (INT_MAX - 2). Enforce it here.
-             *
-             * TODO: Large file support is large-ly untested. Remove this restriction and test with a large set of large files of various types.
-             * libclamav's integer type safety has come a long way since 2014, so it's possible we could lift this restriction, but at least one
-             * of the parsers is bound to behave badly with large files. */
-            if ((uint64_t)num > INT_MAX - 2) {
-                if ((uint64_t)num > (uint64_t)2 * 1024 * 1024 * 1024 && num != LLONG_MAX) {
-                    // If greater than 2GB, warn. If exactly at 2GB, don't hassle the user.
-                    cli_warnmsg("Max file-size was set to %lld bytes. Unfortunately, scanning files greater than 2147483647 bytes (2 GiB - 1) is not supported.\n", num);
-                }
-                engine->maxfilesize = INT_MAX - 2;
+            if (engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) {
+                const uint64_t maximum = UINT64_C(50) * 1024 * 1024 * 1024;
+                if (num < 0 || (num && (uint64_t)num > maximum))
+                    return CL_EARG;
+                engine->maxfilesize = num ? (uint64_t)num : maximum;
             } else {
-                engine->maxfilesize = num;
+                if ((uint64_t)num > INT_MAX - 2) {
+                    if ((uint64_t)num > (uint64_t)2 * 1024 * 1024 * 1024 && num != LLONG_MAX)
+                        cli_warnmsg("Max file-size was set to %lld bytes. Scanning above 2 GiB requires explicit large-file mode.\n", num);
+                    engine->maxfilesize = INT_MAX - 2;
+                } else {
+                    engine->maxfilesize = num;
+                }
             }
             break;
+        case CL_ENGINE_LARGE_FILES:
+#if defined(C_LINUX) || defined(C_DARWIN)
+            if (num && (sizeof(size_t) < 8 || sizeof(off_t) < 8))
+                return CL_EARG;
+            if (num) {
+                engine->engine_options |= ENGINE_OPTIONS_LARGE_FILES;
+                if (!engine->maxfilesize || engine->maxfilesize > UINT64_C(50) * 1024 * 1024 * 1024)
+                    engine->maxfilesize = UINT64_C(50) * 1024 * 1024 * 1024;
+            } else {
+                engine->engine_options &= ~ENGINE_OPTIONS_LARGE_FILES;
+                if (engine->maxfilesize > INT_MAX - 2)
+                    engine->maxfilesize = INT_MAX - 2;
+            }
+            break;
+#else
+            if (num)
+                return CL_EARG;
+            break;
+#endif
         case CL_ENGINE_MAX_RECURSION:
             if (!num) {
                 cli_warnmsg("MaxRecursion: the value of 0 is not allowed, using default: %u\n", CLI_DEFAULT_MAXRECLEVEL);
@@ -846,6 +865,8 @@ long long cl_engine_get_num(const struct cl_engine *engine, enum cl_engine_field
             return engine->dboptions;
         case CL_ENGINE_MAX_SCANSIZE:
             return engine->maxscansize;
+        case CL_ENGINE_LARGE_FILES:
+            return !!(engine->engine_options & ENGINE_OPTIONS_LARGE_FILES);
         case CL_ENGINE_MAX_FILESIZE:
             return engine->maxfilesize;
         case CL_ENGINE_MAX_RECURSION:

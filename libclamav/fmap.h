@@ -99,7 +99,14 @@ struct cl_fmap {
     uint64_t *bitmap;
     char *name; /* name of the file, e.g. as recorded in a zip file entry record */
     char *path; /* path to the file/tempfile, if fmap was created from a file descriptor */
+    size_t file_backed_length;
+    uint64_t file_backed_started_us;
 };
+
+#if defined(C_LINUX) || defined(C_DARWIN)
+fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *name,
+                       const char *path, uint32_t max_millis, uint64_t deadline_us, cl_error_t *status);
+#endif
 
 /**
  * @brief Create a new fmap given a file descriptor.

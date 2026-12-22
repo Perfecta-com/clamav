@@ -59,7 +59,7 @@ struct cli_lsig_matches {
 typedef struct cli_ac_data {
     uint64_t ***offmatrix;
     uint32_t partsigs, lsigs, reloffsigs;
-    uint32_t **lsigcnt;
+    uint64_t **lsigcnt;
     uint64_t **lsigsuboff_last, **lsigsuboff_first;
     struct cli_lsig_matches **lsig_matches;
     uint8_t *yr_matches;
@@ -165,7 +165,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint64_t realoff, int partial);
 
 cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, unsigned lsigid1);
-int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigned int *cnt, uint64_t *ids, unsigned int parse_only);
+int cli_ac_chklsig(const char *expr, const char *end, const uint64_t *lsigcnt, uint64_t *cnt, uint64_t *ids, unsigned int parse_only);
 void cli_ac_freedata(struct cli_ac_data *data);
 cl_error_t cli_ac_scanbuff(const unsigned char *buffer, uint32_t length, const char **virname, void **customdata, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, uint64_t offset, cli_file_t ftype, struct cli_matched_type **ftoffset, unsigned int mode, cli_ctx *ctx);
 cl_error_t cli_ac_buildtrie(struct cli_matcher *root);

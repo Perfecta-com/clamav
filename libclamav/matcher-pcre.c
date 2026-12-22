@@ -26,6 +26,10 @@
 #endif
 
 #include "clamav.h"
+#if defined(C_LINUX) || defined(C_DARWIN)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "dconf.h"
 #include "events.h"
 #include "others.h"
@@ -554,7 +558,8 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, size_t length, const ch
     struct cli_ac_result *newres;
     uint64_t adjbuffer, adjshift;
     size_t adjlength;
-    unsigned int i, evalcnt = 0;
+    unsigned int i;
+    uint64_t evalcnt = 0;
     uint64_t evalids = 0;
     uint32_t global, encompass, rolling;
     int rc          = 0;
@@ -654,6 +659,10 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, size_t length, const ch
             /* reset the match results */
             if ((ret = cli_pcre_results_reset(&p_res, pd)) != CL_SUCCESS)
                 break;
+
+            p_res.strict_coverage = ctx && ctx->options &&
+                                     ((ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+                                      (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES));
 
             /* performance metrics */
             cli_event_time_start(p_sigevents, pm->sigtime_id);
@@ -782,4 +791,121 @@ void cli_pcre_freetable(struct cli_matcher *root)
     MPOOL_FREE(root->mempool, root->pcre_metatable);
     root->pcre_metatable = NULL;
     root->pcre_metas     = 0;
+}
+
+/* Check triggers before reading the subject. In particular, an untriggered
+ * signature must not cause a complete snapshot of a large file. */
+static cl_error_t pcre_subject_required(const struct cli_matcher *root, struct cli_ac_data *mdata,
+                                        const struct cli_pcre_off *offsets, bool *required)
+{
+    unsigned int i;
+    uint64_t count;
+    uint64_t ids;
+
+    *required = false;
+    for (i = 0; i < root->pcre_metas; i++) {
+        const struct cli_pcre_meta *pattern = root->pcre_metatable[i];
+        if ((pattern->flags & CLI_PCRE_DISABLED) ||
+            (offsets && offsets->offset[i] == CLI_OFF_NONE_WIDE))
+            continue;
+        if (pattern->lsigid[0] && strcmp(pattern->trigger, PCRE_BYPASS)) {
+            if (!mdata)
+                return CL_ENULLARG;
+            count = 0;
+            ids = 0;
+            if (cli_ac_chklsig(pattern->trigger, pattern->trigger + strlen(pattern->trigger),
+                              mdata->lsigcnt[pattern->lsigid[1]], &count, &ids, 0) != 1)
+                continue;
+        }
+        *required = true;
+        break;
+    }
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_pcre_scan_fmap(fmap_t *map, const char **virname, struct cli_ac_result **res,
+                              const struct cli_matcher *root, struct cli_ac_data *mdata,
+                              const struct cli_pcre_off *offsets, cli_ctx *ctx)
+{
+    const unsigned char *subject;
+    cl_error_t status;
+    bool required;
+
+    if (!map || !root)
+        return CL_ENULLARG;
+    if (!root->pcre_metas || !root->pcre_metatable ||
+        (ctx && ctx->dconf && !(ctx->dconf->pcre & PCRE_CONF_SUPPORT)))
+        return CL_SUCCESS;
+    status = pcre_subject_required(root, mdata, offsets, &required);
+    if (status != CL_SUCCESS || !required)
+        return status;
+    if (!map->len)
+        return cli_pcre_scanbuf((const unsigned char *)"", 0, virname, res, root, mdata, offsets, ctx);
+
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if (map->len > 8 * 1024 * 1024 && !map->file_backed_length) {
+        const size_t chunk_size = 1024 * 1024;
+        size_t position = 0;
+        char *name = NULL;
+        int fd = -1;
+        void *view = MAP_FAILED;
+
+        status = cli_gentempfd(ctx && ctx->engine ? ctx->engine->tmpdir : NULL, &name, &fd);
+        if (status != CL_SUCCESS)
+            return status;
+        status = cli_unlink(name);
+        if (status != CL_SUCCESS)
+            goto done;
+        free(name);
+        name = NULL;
+
+        /* Write the private snapshot through checked I/O. A writable mapping
+         * could fault when temporary storage runs out. The read-only mapping
+         * below is created only after every write has completed. */
+        while (position < map->len) {
+            size_t amount = MIN(chunk_size, map->len - position);
+            if (ctx) {
+                status = cli_checktimelimit(ctx);
+                if (status != CL_SUCCESS)
+                    goto done;
+            }
+            subject = fmap_need_off_once(map, position, amount);
+            if (!subject) {
+                status = CL_EREAD;
+                goto done;
+            }
+            if (cli_writen(fd, subject, amount) != amount) {
+                status = CL_EWRITE;
+                goto done;
+            }
+            position += amount;
+        }
+        if (fsync(fd) != 0) {
+            status = CL_EWRITE;
+            goto done;
+        }
+        cli_dbgmsg("PCRE snapshot copied %zu subject bytes\n", position);
+        view = mmap(NULL, map->len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (view == MAP_FAILED) {
+            status = CL_EMEM;
+            goto done;
+        }
+        status = cli_pcre_scanbuf(view, map->len, virname, res, root, mdata, offsets, ctx);
+
+done:
+        if (view != MAP_FAILED && munmap(view, map->len) != 0 && status == CL_SUCCESS)
+            status = CL_EMEM;
+        if (close(fd) != 0 && status == CL_SUCCESS)
+            status = CL_EWRITE;
+        if (name) {
+            (void)cli_unlink(name);
+            free(name);
+        }
+        return status;
+    }
+#endif
+    subject = fmap_need_off_once(map, 0, map->len);
+    if (!subject)
+        return CL_EREAD;
+    return cli_pcre_scanbuf(subject, map->len, virname, res, root, mdata, offsets, ctx);
 }

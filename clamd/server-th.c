@@ -1238,6 +1238,9 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
         options.general |= CL_SCAN_GENERAL_HEURISTICS;
     }
 
+    if (optget(opts, "StrictCoverage")->enabled)
+        options.general |= CL_SCAN_GENERAL_STRICT_COVERAGE;
+
     if (optget(opts, "ScanPE")->enabled) {
         logg(LOGG_INFO, "Portable Executable support enabled.\n");
         options.parse |= CL_SCAN_PARSE_PE;

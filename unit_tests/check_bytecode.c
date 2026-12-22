@@ -167,6 +167,34 @@ static void runtest(const char *file, uint64_t expected, int fail, int nojit,
         close(fdin);
 }
 
+START_TEST(test_bytecode_legacy_match_boundaries)
+{
+    uint64_t counts[64] = {0}, offsets[64] = {0};
+    uint32_t legacy_counts[64], legacy_offsets[64];
+    unsigned int i;
+
+    counts[63] = UINT32_MAX;
+    offsets[62] = CLI_OFF_NONE - 1;
+    offsets[63] = CLI_OFF_NONE_WIDE;
+    ck_assert_int_eq(cli_bytecode_legacy_matches(counts, offsets, legacy_counts, legacy_offsets), CL_SUCCESS);
+    ck_assert_uint_eq(legacy_counts[63], UINT32_MAX);
+    ck_assert_uint_eq(legacy_offsets[62], CLI_OFF_NONE - 1);
+    ck_assert_uint_eq(legacy_offsets[63], CLI_OFF_NONE);
+
+    for (i = 0; i < 3; i++) {
+        uint32_t saved_counts[64], saved_offsets[64];
+        counts[63] = i == 0 ? (uint64_t)UINT32_MAX + 1 : UINT32_MAX;
+        offsets[63] = i == 1 ? CLI_OFF_NONE : (i == 2 ? UINT64_C(50000000000) : CLI_OFF_NONE_WIDE);
+        memcpy(saved_counts, legacy_counts, sizeof(saved_counts));
+        memcpy(saved_offsets, legacy_offsets, sizeof(saved_offsets));
+        ck_assert_int_eq(cli_bytecode_legacy_matches(counts, offsets, legacy_counts, legacy_offsets), CL_EFORMAT);
+        ck_assert_int_eq(memcmp(saved_counts, legacy_counts, sizeof(saved_counts)), 0);
+        ck_assert_int_eq(memcmp(saved_offsets, legacy_offsets, sizeof(saved_offsets)), 0);
+    }
+    ck_assert_int_eq(cli_bytecode_legacy_matches(NULL, offsets, legacy_counts, legacy_offsets), CL_ENULLARG);
+}
+END_TEST
+
 START_TEST(test_bytecode_input_range_preserves_context)
 {
     struct cli_bc_ctx ctx = {0};
@@ -630,6 +658,7 @@ Suite *test_bytecode_suite(void)
     tcase_add_test(tc_cli_arith, test_inflate_jit);
 
     tcase_add_test(tc_cli_arith, test_bytecode_input_range_preserves_context);
+    tcase_add_test(tc_cli_arith, test_bytecode_legacy_match_boundaries);
     tcase_add_test(tc_cli_arith, test_arith_int);
     tcase_add_test(tc_cli_arith, test_apicalls_int);
     tcase_add_test(tc_cli_arith, test_apicalls2_int);

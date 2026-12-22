@@ -283,6 +283,8 @@ void help(void)
     mprintf(LOGG_INFO, "    --fail-if-cvd-older-than=days        Return with a nonzero error code if virus database outdated.\n");
     mprintf(LOGG_INFO, "    --log=FILE            -l FILE        Save scan report to FILE.\n");
     mprintf(LOGG_INFO, "    --recursive[=yes/no(*)]  -r          Scan subdirectories recursively.\n");
+    mprintf(LOGG_INFO, "    --large-files[=yes/no(*)]            Enable file-backed scanning up to 50 GiB with strict coverage.\n");
+    mprintf(LOGG_INFO, "    --strict-coverage[=yes/no(*)]        Return errors for incomplete scan coverage.\n");
     mprintf(LOGG_INFO, "    --allmatch[=yes/no(*)]   -z          Continue scanning within file after finding a match.\n");
     mprintf(LOGG_INFO, "    --cross-fs[=yes(*)/no]               Scan files and directories on other filesystems.\n");
     mprintf(LOGG_INFO, "    --follow-dir-symlinks[=0/1(*)/2]     Follow directory symlinks (0 = never, 1 = direct, 2 = always).\n");

@@ -223,12 +223,7 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
 
                 cli_dbgmsg("matcher_run: performing regex matching on full map: %zu+%u(%zu) >= %zu\n", offset, length, offset + length, map->len);
 
-                buffer = fmap_need_off_once(map, 0, map->len);
-                if (!buffer)
-                    return CL_EMEM;
-
-                /* scan the full buffer */
-                ret = cli_pcre_scanbuf(buffer, map->len, virname, acres, root, mdata, poffdata, ctx);
+                ret = cli_pcre_scan_fmap(map, virname, acres, root, mdata, poffdata, ctx);
             }
         } else if (pcremode == PCRE_SCAN_BUFF) {
             /* check that scanned buffer does not exceed pcre maxfilesize limit */
@@ -261,7 +256,7 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     return ret;
 }
 
-cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t offset, cli_ctx *ctx, cli_file_t ftype, struct cli_ac_data **acdata)
+cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint64_t offset, cli_ctx *ctx, cli_file_t ftype, struct cli_ac_data **acdata)
 {
     cl_error_t ret = CL_CLEAN;
     unsigned int i = 0, j = 0;
@@ -312,7 +307,10 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t 
             cli_ac_freedata(&matcher_data);
         }
 
-        if (ret == CL_EMEM || ret == CL_VIRUS) {
+        if (ret == CL_EMEM || ret == CL_VIRUS ||
+            (ret != CL_SUCCESS &&
+             ((ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+              (engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)))) {
             return ret;
         }
 
@@ -426,6 +424,21 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
             cli_errmsg("cli_caloff: Offset string too long\n");
             return CL_EMALFDB;
         }
+        /* Signature operands retain their existing 32-bit encoding. Reject
+         * values that would alias a different position when decoded. */
+        {
+            uint64_t value = 0;
+            const unsigned char *digit;
+            for (digit = (const unsigned char *)offstr; *digit; digit++) {
+                if (*digit >= '0' && *digit <= '9') {
+                    value = value * 10 + (*digit - '0');
+                    if (value > UINT32_MAX)
+                        return CL_EMALFDB;
+                } else {
+                    value = 0;
+                }
+            }
+        }
         strcpy(offcpy, offstr);
 
         if ((pt = strchr(offcpy, ','))) {
@@ -433,7 +446,7 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                 cli_errmsg("cli_caloff: Invalid offset shift value\n");
                 return CL_EMALFDB;
             }
-            offdata[2] = atoi(pt + 1);
+            offdata[2] = (uint32_t)strtoull(pt + 1, NULL, 10);
             *pt        = 0;
         } else {
             offdata[2] = 0;
@@ -451,7 +464,7 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                 cli_errmsg("cli_caloff: Invalid offset value\n");
                 return CL_EMALFDB;
             }
-            offdata[1] = atoi(&offcpy[3]);
+            offdata[1] = (uint32_t)strtoull(&offcpy[3], NULL, 10);
 
         } else if (offcpy[0] == 'S') {
             if (offcpy[1] == 'E') {
@@ -460,7 +473,7 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                     return CL_EMALFDB;
                 }
                 offdata[0] = CLI_OFF_SE;
-                offdata[3] = atoi(&offcpy[2]);
+                offdata[3] = (uint32_t)strtoull(&offcpy[2], NULL, 10);
 
             } else if (!strncmp(offstr, "SL+", 3)) {
                 offdata[0] = CLI_OFF_SL_PLUS;
@@ -468,7 +481,7 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                     cli_errmsg("cli_caloff: Invalid offset value\n");
                     return CL_EMALFDB;
                 }
-                offdata[1] = atoi(&offcpy[3]);
+                offdata[1] = (uint32_t)strtoull(&offcpy[3], NULL, 10);
 
             } else if (sscanf(offcpy, "S%u+%u", &n, &val) == 2) {
                 offdata[0] = CLI_OFF_SX_PLUS;
@@ -485,7 +498,7 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                 cli_errmsg("cli_caloff: Invalid offset value\n");
                 return CL_EMALFDB;
             }
-            offdata[1] = atoi(&offcpy[4]);
+            offdata[1] = (uint32_t)strtoull(&offcpy[4], NULL, 10);
         } else if (!strncmp(offcpy, "VI", 2)) {
             /* versioninfo */
             offdata[0] = CLI_OFF_VERSION;
@@ -506,8 +519,10 @@ cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cl
                 cli_errmsg("cli_caloff: Invalid offset value\n");
                 return CL_EMALFDB;
             }
-            *offset_min = offdata[1] = atoi(offcpy);
-            *offset_max              = *offset_min + offdata[2];
+            *offset_min = offdata[1] = (uint32_t)strtoull(offcpy, NULL, 10);
+            if ((uint64_t)*offset_min + offdata[2] >= CLI_OFF_NONE)
+                return CL_EMALFDB;
+            *offset_max = *offset_min + offdata[2];
         }
 
         if (offdata[0] != CLI_OFF_ANY && offdata[0] != CLI_OFF_ABSOLUTE &&
@@ -905,7 +920,7 @@ static int intermediates_eval(cli_ctx *ctx, struct cli_ac_lsig *ac_lsig)
 static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info, uint32_t lsid)
 {
     cl_error_t status           = CL_CLEAN;
-    unsigned evalcnt            = 0;
+    uint64_t evalcnt            = 0;
     uint64_t evalids            = 0;
     fmap_t *new_map             = NULL;
     struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsid];
@@ -1033,22 +1048,14 @@ static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
         }
     } else {
         // Logical sig depends on bytecode match. Check for the bytecode match.
-        uint32_t bytecode_offsets[64];
-        unsigned int i;
-
-        for (i = 0; i < sizeof(bytecode_offsets) / sizeof(bytecode_offsets[0]); i++) {
-            uint64_t offset = acdata->lsigsuboff_first[lsid][i];
-            if (offset == CLI_OFF_NONE_WIDE) {
-                bytecode_offsets[i] = CLI_OFF_NONE;
-            } else if (offset >= CLI_OFF_NONE) {
-                cli_errmsg("Logical signature offset is outside the bytecode ABI range\n");
-                status = CL_EFORMAT;
-                goto done;
-            } else {
-                bytecode_offsets[i] = (uint32_t)offset;
-            }
+        uint32_t bytecode_offsets[64], bytecode_counts[64];
+        status = cli_bytecode_legacy_matches(acdata->lsigcnt[lsid], acdata->lsigsuboff_first[lsid],
+                                             bytecode_counts, bytecode_offsets);
+        if (status != CL_SUCCESS) {
+            cli_errmsg("Logical signature matches are outside the bytecode ABI range\n");
+            goto done;
         }
-        status = cli_bytecode_runlsig(ctx, target_info, &ctx->engine->bcs, ac_lsig->bc_idx, acdata->lsigcnt[lsid], bytecode_offsets, ctx->fmap);
+        status = cli_bytecode_runlsig(ctx, target_info, &ctx->engine->bcs, ac_lsig->bc_idx, bytecode_counts, bytecode_offsets, ctx->fmap);
         if (CL_SUCCESS != status) {
             goto done;
         }

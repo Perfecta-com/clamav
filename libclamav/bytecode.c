@@ -2822,6 +2822,26 @@ cl_error_t cli_bytecode_context_setfile(struct cli_bc_ctx *ctx, fmap_t *map)
     return CL_SUCCESS;
 }
 
+/* Preserve the vendor bytecode ABI while native matchers use wide counters.
+ * Validate the complete input before updating either legacy output array. */
+cl_error_t cli_bytecode_legacy_matches(const uint64_t *counts, const uint64_t *offsets,
+                                      uint32_t *legacy_counts, uint32_t *legacy_offsets)
+{
+    unsigned int i;
+    if (!counts || !offsets || !legacy_counts || !legacy_offsets)
+        return CL_ENULLARG;
+    for (i = 0; i < 64; i++) {
+        if (counts[i] > UINT32_MAX ||
+            (offsets[i] != CLI_OFF_NONE_WIDE && offsets[i] >= CLI_OFF_NONE))
+            return CL_EFORMAT;
+    }
+    for (i = 0; i < 64; i++) {
+        legacy_counts[i] = (uint32_t)counts[i];
+        legacy_offsets[i] = offsets[i] == CLI_OFF_NONE_WIDE ? CLI_OFF_NONE : (uint32_t)offsets[i];
+    }
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
                                 const struct cli_all_bc *bcs, unsigned bc_idx,
                                 const uint32_t *lsigcnt,

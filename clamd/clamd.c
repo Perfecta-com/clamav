@@ -507,6 +507,13 @@ int main(int argc, char **argv)
             break;
         }
 
+        if (optget(opts, "LargeFiles")->enabled &&
+            cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 1) != CL_SUCCESS) {
+            logg(LOGG_ERROR, "Large-file mode requires 64-bit Linux or macOS.\n");
+            ret = 1;
+            break;
+        }
+
         if ((opt = optget(opts, "cache-size"))->enabled)
             cl_engine_set_num(engine, CL_ENGINE_CACHE_SIZE, opt->numarg);
         if (optget(opts, "disable-cache")->enabled)

@@ -935,6 +935,149 @@ done:
     return m;
 }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+static void snapshot_unmap(fmap_t *map)
+{
+    (void)munmap((void *)map->data, map->file_backed_length);
+    (void)close((int)(intptr_t)map->handle);
+    unmap_malloc(map);
+}
+
+/* Own a stable snapshot so read-only mapped pages can be reclaimed without
+ * growing anonymous memory or exposing scans to truncation of the source. */
+fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *name,
+                       const char *path, uint32_t max_millis, uint64_t deadline_us, cl_error_t *status)
+{
+    STATBUF before, after;
+    struct timeval now;
+    uint64_t started_us = 0;
+    fmap_t *map = NULL;
+    char *temporary = NULL;
+    uint8_t *buffer = NULL;
+    void *view = MAP_FAILED;
+    int output = -1;
+    size_t position = 0;
+
+    if (!status)
+        return NULL;
+    if (gettimeofday(&now, NULL) == 0)
+        started_us = (uint64_t)now.tv_sec * 1000000 + now.tv_usec;
+    else if (max_millis || deadline_us) {
+        *status = CL_ESTAT;
+        return NULL;
+    }
+    if (!deadline_us && max_millis)
+        deadline_us = started_us + (uint64_t)max_millis * 1000;
+
+    *status = CL_ESTAT;
+    if (FSTAT(fd, &before) != 0 || !S_ISREG(before.st_mode) ||
+        before.st_size < 0 || (uint64_t)before.st_size != length)
+        goto done;
+    *status = cli_gentempfd(directory, &temporary, &output);
+    if (*status != CL_SUCCESS)
+        goto done;
+    *status = cli_unlink(temporary);
+    if (*status != CL_SUCCESS)
+        goto done;
+    free(temporary);
+    temporary = NULL;
+    buffer = malloc(1024 * 1024);
+    if (!buffer) {
+        *status = CL_EMEM;
+        goto done;
+    }
+    while (position < length) {
+        size_t requested;
+        ssize_t received;
+        if (deadline_us) {
+            if (gettimeofday(&now, NULL) != 0) {
+                *status = CL_ESTAT;
+                goto done;
+            }
+            if ((uint64_t)now.tv_sec * 1000000 + now.tv_usec >= deadline_us) {
+                *status = CL_ETIMEOUT;
+                goto done;
+            }
+        }
+        requested = MIN(length - position, 1024 * 1024);
+        received = pread(fd, buffer, requested, (off_t)position);
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received <= 0) {
+            *status = CL_EREAD;
+            goto done;
+        }
+        if (cli_writen(output, buffer, (size_t)received) != (size_t)received) {
+            *status = CL_EWRITE;
+            goto done;
+        }
+        position += (size_t)received;
+    }
+    if (FSTAT(fd, &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        before.st_size != after.st_size || before.st_mtime != after.st_mtime || before.st_ctime != after.st_ctime) {
+        *status = CL_EREAD;
+        goto done;
+    }
+#ifdef C_DARWIN
+    if (before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec ||
+        before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec) {
+#else
+    if (before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+        before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
+#endif
+        *status = CL_EREAD;
+        goto done;
+    }
+    if (fsync(output) != 0) {
+        *status = CL_EWRITE;
+        goto done;
+    }
+    view = mmap(NULL, length, PROT_READ, MAP_PRIVATE, output, 0);
+    if (view == MAP_FAILED) {
+        *status = CL_EMAP;
+        goto done;
+    }
+#if HAVE_MADVISE
+    (void)madvise(view, length, MADV_SEQUENTIAL);
+#endif
+    map = fmap_open_memory(view, length, name);
+    if (!map) {
+        *status = CL_EMEM;
+        goto done;
+    }
+    if (path) {
+        map->path = cli_safer_strdup(path);
+        if (!map->path) {
+            *status = CL_EMEM;
+            unmap_malloc(map);
+            map = NULL;
+            goto done;
+        }
+    }
+    map->handle = (void *)(intptr_t)output;
+    map->handle_is_fd = true;
+    map->file_backed_length = length;
+    map->file_backed_started_us = started_us;
+    map->unmap = snapshot_unmap;
+    view = MAP_FAILED;
+    output = -1;
+    *status = CL_SUCCESS;
+    cli_dbgmsg("File-backed snapshot complete: %zu bytes\n", position);
+
+done:
+    free(buffer);
+    if (view != MAP_FAILED)
+        (void)munmap(view, length);
+    if (output >= 0)
+        (void)close(output);
+    if (temporary) {
+        (void)cli_unlink(temporary);
+        free(temporary);
+    }
+    return map;
+}
+#endif
+
 static const void *mem_need(fmap_t *m, size_t at, size_t len, int lock)
 {
     UNUSEDPARAM(lock);

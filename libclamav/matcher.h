@@ -300,7 +300,7 @@ static const struct cli_mtarget cli_mtargets[CLI_MTARGETS] = {
  *                          Required if you want to evaluate logical expressions afterwards.
  * @return cl_error_t
  */
-cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t offset, cli_ctx *ctx, cli_file_t ftype, struct cli_ac_data **acdata);
+cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint64_t offset, cli_ctx *ctx, cli_file_t ftype, struct cli_ac_data **acdata);
 
 /**
  * @brief Non-magic scan matching using a file descriptor for input.

@@ -1783,6 +1783,11 @@ static cl_error_t find_central_directory_header(
     return status;
 }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+static cl_error_t zip64_required(fmap_t *map, bool *required);
+static cl_error_t unzip_native64(cli_ctx *ctx);
+#endif
+
 cl_error_t cli_unzip(cli_ctx *ctx)
 {
     cl_error_t status = CL_ERROR;
@@ -1802,6 +1807,18 @@ cl_error_t cli_unzip(cli_ctx *ctx)
     size_t i;
 
     cli_dbgmsg("in cli_unzip\n");
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)
+        return unzip_native64(ctx);
+    if (ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) {
+        bool wide = false;
+        status = zip64_required(map, &wide);
+        if (status != CL_SUCCESS)
+            return status;
+        if (wide)
+            return unzip_native64(ctx);
+    }
+#endif
     fsize = (uint32_t)map->len;
     if (sizeof(off_t) != sizeof(uint32_t) && (size_t)fsize != map->len) {
         cli_dbgmsg("cli_unzip: file too big\n");
@@ -2167,6 +2184,8 @@ struct zip_literal_directory {
 };
 
 struct zip_literal_member {
+    uint64_t name_offset;
+    uint16_t name_length;
     uint64_t offset;
     uint64_t compressed;
     uint64_t expanded;
@@ -2353,6 +2372,8 @@ static bool zip_literal_member(int fd, const struct zip_literal_directory *dir, 
         return false;
 
     central_name = *cursor + sizeof(central_header);
+    member->name_offset = central_name;
+    member->name_length = CENTRAL_HEADER_flen;
     extra = central_name + CENTRAL_HEADER_flen;
     *cursor = extra + CENTRAL_HEADER_extra_len + CENTRAL_HEADER_comment_len;
     member->offset = CENTRAL_HEADER_off;
@@ -2549,6 +2570,232 @@ cl_error_t cli_unzip_literal(int fd, uint64_t size, uint64_t max_bytes, uint32_t
 done:
     free(buffers);
     return ret;
+}
+
+/* Detect wide metadata without changing the legacy archive recovery path. */
+static cl_error_t zip64_required(fmap_t *map, bool *required)
+{
+    size_t length, index;
+    const uint8_t *tail;
+    uint64_t cursor;
+    uint16_t records, entry;
+
+    *required = map->len > UINT32_MAX;
+    if (*required || map->len < SIZEOF_END_OF_CENTRAL)
+        return CL_SUCCESS;
+    length = MIN(map->len, SIZEOF_END_OF_CENTRAL + UINT16_MAX + 20);
+    tail = fmap_need_off_once(map, map->len - length, length);
+    if (!tail)
+        return CL_EREAD;
+    for (index = length - SIZEOF_END_OF_CENTRAL + 1; index-- > 0;) {
+        if ((uint32_t)cli_readint32(tail + index) != ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_END ||
+            index + SIZEOF_END_OF_CENTRAL + (uint16_t)cli_readint16(tail + index + 20) != length)
+            continue;
+        if ((index >= 20 && (uint32_t)cli_readint32(tail + index - 20) == ZIP64_LOCATOR_MAGIC) ||
+            (uint32_t)cli_readint32(tail + index + 16) == UINT32_MAX ||
+            (uint32_t)cli_readint32(tail + index + 12) == UINT32_MAX ||
+            (uint16_t)cli_readint16(tail + index + 10) == UINT16_MAX) {
+            *required = true;
+            return CL_SUCCESS;
+        }
+        records = (uint16_t)cli_readint16(tail + index + 10);
+        cursor = (uint32_t)cli_readint32(tail + index + 16);
+        for (entry = 0; entry < records; entry++) {
+            const uint8_t *header = fmap_need_off_once(map, cursor, SIZEOF_CENTRAL_HEADER);
+            if (!header || (uint32_t)cli_readint32(header) != ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_BEGIN)
+                return CL_SUCCESS;
+            if ((uint32_t)cli_readint32(header + 20) == UINT32_MAX ||
+                (uint32_t)cli_readint32(header + 24) == UINT32_MAX ||
+                (uint32_t)cli_readint32(header + 42) == UINT32_MAX) {
+                *required = true;
+                return CL_SUCCESS;
+            }
+            cursor += SIZEOF_CENTRAL_HEADER + (uint16_t)cli_readint16(header + 28) +
+                      (uint16_t)cli_readint16(header + 30) + (uint16_t)cli_readint16(header + 32);
+            if (cursor > map->len)
+                return CL_SUCCESS;
+        }
+        return CL_SUCCESS;
+    }
+    return CL_SUCCESS;
+}
+
+struct zip_native_output {
+    int fd;
+    cli_ctx *ctx;
+};
+
+static cl_error_t zip_native_write(const uint8_t *data, size_t length, bool new_member, void *context)
+{
+    struct zip_native_output *output = context;
+    cl_error_t status = cli_checktimelimit(output->ctx);
+    UNUSEDPARAM(new_member);
+    if (status != CL_SUCCESS)
+        return status;
+    if (length && cli_writen(output->fd, data, length) != length)
+        return CL_EWRITE;
+    return CL_SUCCESS;
+}
+
+static cl_error_t zip_native_member(int source, const struct zip_literal_directory *directory,
+                                    const struct zip_literal_member *member, uint64_t number,
+                                    uint8_t *buffers, cli_ctx *ctx)
+{
+    char *name = NULL, *path = NULL;
+    struct zip_native_output output = {-1, ctx};
+    cl_error_t status;
+
+    status = cli_checklimits("ZIP64", ctx, member->expanded, 0, 0);
+    if (status != CL_SUCCESS)
+        return status;
+    name = malloc((size_t)member->name_length + 1);
+    if (!name)
+        return CL_EMEM;
+    if (!zip_literal_read(source, directory->offset + directory->size,
+                          member->name_offset, name, member->name_length) ||
+        memchr(name, 0, member->name_length)) {
+        status = CL_EFORMAT;
+        goto done;
+    }
+    name[member->name_length] = 0;
+    status = cli_matchmeta(ctx, name, member->compressed, member->expanded, 0, (unsigned int)number, member->crc);
+    if (status != CL_SUCCESS)
+        goto done;
+    status = cli_gentempfd(ctx->this_layer_tmpdir, &path, &output.fd);
+    if (status != CL_SUCCESS)
+        goto done;
+    status = zip_literal_stream(source, member, buffers, buffers + ZIP_LITERAL_CHUNK,
+                               zip_native_write, &output);
+    if (status != CL_SUCCESS)
+        goto done;
+    if (lseek(output.fd, 0, SEEK_SET) < 0) {
+        status = CL_ESEEK;
+        goto done;
+    }
+    cli_dbgmsg("ZIP64 native member " STDu64 " CRC verified: " STDu64 " bytes\n",
+               number, member->expanded);
+    status = cli_magic_scan_desc(output.fd, path, ctx, name, LAYER_ATTRIBUTES_NONE);
+
+done:
+    if (output.fd >= 0 && close(output.fd) != 0 && status == CL_SUCCESS)
+        status = CL_EWRITE;
+    if (path && !ctx->engine->keeptmp) {
+        cl_error_t removed = cli_unlink(path);
+        if (removed != CL_SUCCESS && status == CL_SUCCESS)
+            status = removed;
+    }
+    free(path);
+    free(name);
+    return status;
+}
+
+static cl_error_t unzip_native64(cli_ctx *ctx)
+{
+    struct zip_literal_directory directory;
+    uint64_t cursor, local_end = 0, number;
+    size_t position = 0;
+    uint8_t *buffers = NULL;
+    char *path = NULL;
+    int source = -1;
+    bool found = false;
+    cl_error_t status;
+
+    if (ctx->fmap->file_backed_length == ctx->fmap->len &&
+        !ctx->fmap->nested_offset && ctx->fmap->handle_is_fd) {
+        source = dup((int)(intptr_t)ctx->fmap->handle);
+        if (source < 0)
+            return CL_EOPEN;
+        goto snapshot_ready;
+    }
+    status = cli_gentempfd(ctx->engine->tmpdir, &path, &source);
+
+    if (status != CL_SUCCESS)
+        return status;
+    status = cli_unlink(path);
+    if (status != CL_SUCCESS)
+        goto done;
+    free(path);
+    path = NULL;
+    while (position < ctx->fmap->len) {
+        size_t length = MIN(ctx->fmap->len - position, 1024 * 1024);
+        const uint8_t *data;
+        status = cli_checktimelimit(ctx);
+        if (status != CL_SUCCESS)
+            goto done;
+        data = fmap_need_off_once(ctx->fmap, position, length);
+        if (!data) {
+            status = CL_EREAD;
+            goto done;
+        }
+        if (cli_writen(source, data, length) != length) {
+            status = CL_EWRITE;
+            goto done;
+        }
+        position += length;
+    }
+    if (fsync(source) != 0) {
+        status = CL_EWRITE;
+        goto done;
+    }
+snapshot_ready:
+    status = cli_checktimelimit(ctx);
+    if (status != CL_SUCCESS)
+        goto done;
+    status = zip_literal_directory(source, ctx->fmap->len, &directory);
+    if (status != CL_SUCCESS)
+        goto done;
+    if (directory.count > ZIP_LITERAL_MEMBER_LIMIT) {
+        status = CL_EMAXFILES;
+        goto done;
+    }
+    if (ctx->engine->maxfiles &&
+        (ctx->scannedfiles >= ctx->engine->maxfiles ||
+         directory.count > ctx->engine->maxfiles - ctx->scannedfiles)) {
+        status = CL_EMAXFILES;
+        goto done;
+    }
+    buffers = malloc(2 * ZIP_LITERAL_CHUNK);
+    if (!buffers) {
+        status = CL_EMEM;
+        goto done;
+    }
+    cursor = directory.offset;
+    for (number = 1; number <= directory.count; number++) {
+        struct zip_literal_member member;
+        if (!zip_literal_member(source, &directory, &cursor, local_end, &member)) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+        local_end = member.offset + member.compressed;
+        if ((member.flags & ZIP_DESCRIPTOR_FLAG) &&
+            !zip_literal_descriptor(source, directory.offset, &member, &local_end)) {
+            status = CL_EFORMAT;
+            goto done;
+        }
+        status = zip_native_member(source, &directory, &member, number, buffers, ctx);
+        if (status == CL_VIRUS && SCAN_ALLMATCHES) {
+            found = true;
+            status = CL_SUCCESS;
+        }
+        if (status != CL_SUCCESS)
+            goto done;
+    }
+    if (local_end != directory.offset || cursor != directory.offset + directory.size) {
+        status = CL_EFORMAT;
+        goto done;
+    }
+    if (found)
+        status = CL_VIRUS;
+
+done:
+    free(buffers);
+    if (close(source) != 0 && status == CL_SUCCESS)
+        status = CL_EWRITE;
+    if (path) {
+        (void)cli_unlink(path);
+        free(path);
+    }
+    return status;
 }
 
 #endif

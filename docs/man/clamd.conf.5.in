@@ -668,9 +668,21 @@ Sets the maximum amount of data to be scanned for each input file. Archives and 
 Default: 400M
 .TP
 \fBMaxFileSize SIZE\fR
-Files larger than this limit won't be scanned. Affects the input file itself as well as files contained inside it (when the input file is an archive, a document or some other kind of container). \fBWarning: disabling this limit or setting it too high may result in severe damage to the system. Technical design limitations prevent ClamAV from scanning files greater than 2 GB at this time.\fR
+Files larger than this limit won't be scanned. Affects the input file itself as well as files contained inside it (when the input file is an archive, a document or some other kind of container). The default engine ceiling remains 2 GiB minus 3 bytes. LargeFiles enables a separate ceiling of 50 GiB for supported inputs and reports a coverage error for files above the configured limit.
 .br
 Default: 100M
+.TP
+\fBLargeFiles BOOL\fR
+Opt in to file-backed scanning on 64-bit Linux and macOS. Set MaxFileSize, MaxScanSize, PCREMaxFileSize and MaxScriptNormalize explicitly. Inputs above 8 MiB are copied through checked I/O into private read-only file-backed mappings. TemporaryDirectory must have enough disk space for snapshots and extracted members; do not use a memory-backed directory for large scans. Concurrency multiplies the storage and matcher memory requirements.
+.br
+Large binary data, plain ASCII and canonical single-volume stored or deflated ZIP/ZIP64 archives are supported. Other large parser types, unsupported ZIP features and legacy bytecode requests outside their representable range return errors. PCRE uses a 128 MiB heap limit per match, in addition to configured match and recursion limits. Resource, parser and matching failures are errors rather than clean results. Existing default limits are unchanged. This option does not select LargeInstreamMode or its local literal database profile.
+.br
+Default: no
+.TP
+\fBStrictCoverage BOOL\fR
+Report parser, input and matching coverage errors instead of clearing them. This does not raise size or time limits. LargeFiles implies this behavior.
+.br
+Default: no
 .TP
 \fBMaxRecursion NUMBER\fR
 Nested archives are scanned recursively, e.g. if a Zip archive contains a RAR file, all files within it will also be scanned. This options specifies how deeply the process should be continued. \fBWarning: setting this limit too high may result in severe damage to the system.\fR

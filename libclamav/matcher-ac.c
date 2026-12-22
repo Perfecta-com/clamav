@@ -897,10 +897,11 @@ void cli_ac_free(struct cli_matcher *root)
 /*
  * In parse_only mode this function returns -1 on error or the max subsig id
  */
-int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigned int *cnt, uint64_t *ids, unsigned int parse_only)
+int cli_ac_chklsig(const char *expr, const char *end, const uint64_t *lsigcnt, uint64_t *cnt, uint64_t *ids, unsigned int parse_only)
 {
-    unsigned int i, len = end - expr, pth = 0, opoff = 0, op1off = 0, val;
-    unsigned int blkend = 0, id, modval1, modval2 = 0, lcnt = 0, rcnt = 0, tcnt, modoff = 0;
+    unsigned int i, len = end - expr, pth = 0, opoff = 0, op1off = 0;
+    unsigned int blkend = 0, id, modval1, modval2 = 0, modoff = 0;
+    uint64_t val, lcnt = 0, rcnt = 0, tcnt;
     uint64_t lids = 0, rids = 0, tids;
     int ret, lval, rval;
     char op = 0, op1 = 0, mod = 0, blkmod = 0;
@@ -1598,7 +1599,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 
     data->lsigs = lsigs;
     if (lsigs) {
-        data->lsigcnt = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
+        data->lsigcnt = calloc(lsigs, sizeof(*data->lsigcnt));
         if (!data->lsigcnt) {
             if (partsigs)
                 free(data->offmatrix);
@@ -1609,7 +1610,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt\n");
             return CL_EMEM;
         }
-        data->lsigcnt[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
+        data->lsigcnt[0] = cli_max_calloc(lsigs, 64 * sizeof(**data->lsigcnt));
         if (!data->lsigcnt[0]) {
             free(data->lsigcnt);
             if (partsigs)

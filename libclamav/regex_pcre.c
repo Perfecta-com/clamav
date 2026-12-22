@@ -149,6 +149,7 @@ cl_error_t cli_pcre_compile(struct cli_pcre_data *pd, long long unsigned match_l
 int cli_pcre_match(struct cli_pcre_data *pd, const unsigned char *buffer, size_t buflen, size_t override_offset, int options, struct cli_pcre_results *results)
 {
     int rc;
+    pcre2_match_context *bounded = NULL;
 
     PCRE2_SIZE *ovector;
     size_t startoffset;
@@ -158,11 +159,31 @@ int cli_pcre_match(struct cli_pcre_data *pd, const unsigned char *buffer, size_t
     if (override_offset != pd->search_offset)
         startoffset = override_offset;
 
-    /* execute the pcre and return */
-    rc = pcre2_match(pd->re, buffer, buflen, startoffset, options, results->match_data, pd->mctx);
+    if (results->strict_coverage) {
+#if PCRE2_MAJOR > 10 || (PCRE2_MAJOR == 10 && PCRE2_MINOR >= 30)
+        bounded = pcre2_match_context_copy(pd->mctx);
+        if (!bounded) {
+            results->err = CL_EMEM;
+            return PCRE2_ERROR_NOMEMORY;
+        }
+        /* PCRE2 heap limits use KiB. Keep mutable match contexts local to
+         * this call so concurrent scans cannot change one another's limits. */
+        pcre2_set_heap_limit(bounded, 128 * 1024);
+#else
+        results->err = CL_EARG;
+        return PCRE2_ERROR_INTERNAL;
+#endif
+    }
+
+    rc = pcre2_match(pd->re, buffer, buflen, startoffset, options, results->match_data,
+                     bounded ? bounded : pd->mctx);
+    if (bounded)
+        pcre2_match_context_free(bounded);
     if (rc < 0 && rc != PCRE2_ERROR_NOMATCH) {
         switch (rc) {
             case PCRE2_ERROR_CALLOUT:
+                if (results->strict_coverage)
+                    results->err = CL_ERROR;
                 break;
             case PCRE2_ERROR_NOMEMORY:
                 cli_errmsg("cli_pcre_match: pcre_exec: out of memory\n");
@@ -170,13 +191,22 @@ int cli_pcre_match(struct cli_pcre_data *pd, const unsigned char *buffer, size_t
                 break;
             case PCRE2_ERROR_MATCHLIMIT:
                 cli_dbgmsg("cli_pcre_match: pcre_exec: match limit exceeded\n");
+                if (results->strict_coverage)
+                    results->err = CL_EMAXSIZE;
                 break;
             case PCRE2_ERROR_RECURSIONLIMIT:
                 cli_dbgmsg("cli_pcre_match: pcre_exec: recursive limit exceeded\n");
+                if (results->strict_coverage)
+                    results->err = CL_EMAXSIZE;
                 break;
+#ifdef PCRE2_ERROR_HEAPLIMIT
+            case PCRE2_ERROR_HEAPLIMIT:
+                results->err = results->strict_coverage ? CL_EMAXSIZE : CL_BREAK;
+                break;
+#endif
             default:
                 cli_errmsg("cli_pcre_match: pcre_exec: returned error %d\n", rc);
-                results->err = CL_BREAK;
+                results->err = results->strict_coverage ? CL_ERROR : CL_BREAK;
         }
     } else if (rc > 0) {
         ovector = pcre2_get_ovector_pointer(results->match_data);

@@ -89,6 +89,7 @@ CLAMAV_PRIVATE {
     cli_pcre_perf_events_destroy;
     cli_pcre_build;
     cli_pcre_scanbuf;
+    cli_pcre_scan_fmap;
     cli_pcre_recaloff;
     cli_pcre_freeoff;
 
@@ -190,6 +191,7 @@ CLAMAV_PRIVATE {
     cli_bm_free;
     cli_initroots;
     cli_scan_buff;
+    cli_caloff;
     cli_scan_fmap;
     hm_addhash_bin;
     cli_hm_have_size;
@@ -233,6 +235,7 @@ CLAMAV_PRIVATE {
     cli_bytecode_context_setparam_int;
     cli_bytecode_context_setparam_ptr;
     cli_bytecode_context_setfile;
+    cli_bytecode_legacy_matches;
     cli_bytecode_context_getresult_int;
 
     cli_bytecode_init;

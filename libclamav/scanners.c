@@ -2650,7 +2650,8 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     char *tmpname = NULL;
     int ofd       = -1;
     struct cli_matcher *target_ac_root;
-    uint32_t maxpatlen, offset = 0;
+    uint32_t maxpatlen;
+    uint64_t offset = 0;
     struct cli_matcher *generic_ac_root;
     struct cli_ac_data gmdata, tmdata;
     int gmdata_initialized = 0;
@@ -2661,6 +2662,7 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     size_t at = 0;
     uint64_t curr_len;
     struct cli_target_info info;
+    bool strict, normalize_to_file;
 
     if (!ctx || !ctx->engine->root)
         return CL_ENULLARG;
@@ -2670,6 +2672,10 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     generic_ac_root = ctx->engine->root[0];
     target_ac_root  = ctx->engine->root[7];
     maxpatlen       = target_ac_root ? target_ac_root->maxpatlen : 0;
+    strict = (ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+             (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES);
+    normalize_to_file = (target_ac_root && (target_ac_root->ac_reloff_num > 0 || target_ac_root->linked_bcs)) ||
+                        ((ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) && curr_len > 8 * 1024 * 1024);
 
     // Initialize info so it's safe to pass to destroy later
     cli_targetinfo_init(&info);
@@ -2679,7 +2685,7 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     /* CL_ENGINE_MAX_SCRIPTNORMALIZE */
     if (curr_len > ctx->engine->maxscriptnormalize) {
         cli_dbgmsg("cli_scanscript: exiting (file larger than MaxScriptSize)\n");
-        ret = CL_SUCCESS;
+        ret = strict ? CL_EMAXSIZE : CL_SUCCESS;
         goto done;
     }
 
@@ -2703,7 +2709,7 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     /* dump to disk only if explicitly asked to
      * or if necessary to check relative offsets,
      * otherwise we can process just in-memory */
-    if (ctx->engine->keeptmp || (target_ac_root && (target_ac_root->ac_reloff_num > 0 || target_ac_root->linked_bcs))) {
+    if (ctx->engine->keeptmp || normalize_to_file) {
         if ((ret = cli_gentempfd(ctx->this_layer_tmpdir, &tmpname, &ofd))) {
             cli_dbgmsg("cli_scanscript: Can't generate temporary file/descriptor\n");
             goto done;
@@ -2716,12 +2722,19 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
     mdata[1] = &gmdata;
 
     /* If there's a relative offset in target_ac_root or triggered bytecodes, normalize to file.*/
-    if (target_ac_root && (target_ac_root->ac_reloff_num > 0 || target_ac_root->linked_bcs)) {
+    if (normalize_to_file) {
         size_t map_off = 0;
         while (map_off < map->len) {
             size_t written;
-            if (!(written = text_normalize_map(&state, map, map_off)))
+            if (strict && (ret = cli_checktimelimit(ctx)) != CL_SUCCESS)
+                goto done;
+            if (!(written = text_normalize_map(&state, map, map_off))) {
+                if (strict) {
+                    ret = CL_EREAD;
+                    goto done;
+                }
                 break;
+            }
             map_off += written;
 
             if (cli_writen(ofd, state.out, state.out_pos) != state.out_pos) {
@@ -2733,9 +2746,28 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
         }
 
         /* Temporarily store the normalized file map in the context. */
+#if defined(C_LINUX) || defined(C_DARWIN)
+        if (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) {
+            STATBUF normalized_stat;
+            if (FSTAT(ofd, &normalized_stat) != 0 || normalized_stat.st_size < 0) {
+                ret = CL_ESTAT;
+                goto done;
+            }
+            if (!normalized_stat.st_size)
+                goto done;
+            ret = cli_updatelimits(ctx, normalized_stat.st_size);
+            if (ret != CL_SUCCESS)
+                goto done;
+            new_map = fmap_snapshot(ofd, normalized_stat.st_size, ctx->engine->tmpdir, NULL, tmpname,
+                                     ctx->engine->maxscantime,
+                                     ctx->time_limit.tv_sec ? (uint64_t)ctx->time_limit.tv_sec * 1000000 + ctx->time_limit.tv_usec : 0, &ret);
+        } else
+#endif
         new_map = fmap_new(ofd, 0, 0, NULL, tmpname);
         if (new_map == NULL) {
             cli_dbgmsg("cli_scanscript: could not map file %s\n", tmpname);
+            if (strict && ret == CL_SUCCESS)
+                ret = CL_EMAP;
             goto done;
         }
 
@@ -3668,6 +3700,12 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
 
     // In allmatch-mode, ret will never be CL_VIRUS, so ret may be used exclusively for file type detection and for terminal errors.
     // When not in allmatch-mode, it's more important to return right away if ret is CL_VIRUS, so we don't care if file type matches were found.
+    if (ret >= CL_TYPENO && (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) &&
+        ctx->fmap->len > INT_MAX - 2) {
+        /* Embedded parsers still use narrow offsets. Preserve the full raw
+         * matcher result, but never clear content they cannot inspect. */
+        ret = CL_EFORMAT;
+    }
     if (ret >= CL_TYPENO) {
         size_t last_offset = 0;
 
@@ -4430,6 +4468,13 @@ static inline bool result_should_goto_done(cli_ctx *ctx, cl_error_t result_in, c
         halt_scan = true;
     }
 
+    if (((ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+         (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)) &&
+        result_in >= CL_ENULLARG && result_in != CL_VERIFIED && result_in != CL_BREAK) {
+        *result_out = result_in;
+        return true;
+    }
+
     switch (result_in) {
         /*
          * Reasons to halt the scan and report the error up to the caller/user.
@@ -4753,9 +4798,12 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         goto early_ret;
     }
 
-    if (cli_updatelimits(ctx, ctx->fmap->len) != CL_SUCCESS) {
+    status = cli_updatelimits(ctx, ctx->fmap->len);
+    if (status != CL_SUCCESS) {
         emax_reached(ctx);
-        status = CL_SUCCESS;
+        if (!(ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) &&
+            !(ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES))
+            status = CL_SUCCESS;
         cli_dbgmsg("cli_magic_scan: returning %d %s (no post, no cache)\n", status, __AT__);
         goto early_ret;
     }
@@ -4789,6 +4837,13 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
         status = CL_EREAD;
         cli_dbgmsg("cli_magic_scan: cli_determine_fmap_type returned CL_TYPE_ERROR\n");
         cli_dbgmsg("cli_magic_scan: returning %d %s (no post, no cache)\n", status, __AT__);
+        goto early_ret;
+    }
+    if ((ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) &&
+        ctx->fmap->len > INT_MAX - 2 &&
+        type != CL_TYPE_BINARY_DATA && type != CL_TYPE_TEXT_ASCII && type != CL_TYPE_ZIP) {
+        cli_dbgmsg("Large-file parser unavailable for type %s\n", cli_ftname(type));
+        status = CL_EFORMAT;
         goto early_ret;
     }
     filetype = cli_ftname(type);
@@ -5669,6 +5724,14 @@ cl_error_t cli_magic_scan_desc_type(int desc, const char *filepath, cli_ctx *ctx
     }
 
     perf_start(ctx, PERFT_MAP);
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if ((ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) && sb.st_size > 8 * 1024 * 1024) {
+        new_map = fmap_snapshot(desc, (size_t)sb.st_size, ctx->engine->tmpdir, name, filepath, ctx->engine->maxscantime,
+                                ctx->time_limit.tv_sec ? (uint64_t)ctx->time_limit.tv_sec * 1000000 + ctx->time_limit.tv_usec : 0, &status);
+        if (!new_map)
+            goto done;
+    } else
+#endif
     new_map = fmap_new(desc, 0, sb.st_size, name, filepath);
     perf_stop(ctx, PERFT_MAP);
     if (NULL == new_map) {
@@ -6034,6 +6097,10 @@ static cl_error_t scan_common(
         if (gettimeofday(&ctx.time_limit, NULL) == 0) {
             uint32_t secs  = ctx.engine->maxscantime / 1000;
             uint32_t usecs = (ctx.engine->maxscantime % 1000) * 1000;
+            if (map->file_backed_started_us) {
+                ctx.time_limit.tv_sec = map->file_backed_started_us / 1000000;
+                ctx.time_limit.tv_usec = map->file_backed_started_us % 1000000;
+            }
             ctx.time_limit.tv_sec += secs;
             ctx.time_limit.tv_usec += usecs;
             if (ctx.time_limit.tv_usec >= 1000000) {
@@ -6393,6 +6460,11 @@ done:
         free(ctx.options);
     }
 
+    if (status == CL_SUCCESS && ctx.limit_exceeded &&
+        ((scanoptions->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+         (engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)))
+        status = CL_EMAXSIZE;
+
     return status;
 }
 
@@ -6667,6 +6739,13 @@ cl_error_t cl_scandesc_ex(
     STATBUF sb;
     char *filename_base = NULL;
 
+    if (scanned_out)
+        *scanned_out = 0;
+    if (verdict_out)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (last_alert_out)
+        *last_alert_out = NULL;
+
     if (!engine || !scanoptions)
         return CL_ENULLARG;
 
@@ -6698,6 +6777,11 @@ cl_error_t cl_scandesc_ex(
         goto done;
     }
     if ((engine->maxfilesize > 0) && ((uint64_t)sb.st_size > engine->maxfilesize)) {
+        if ((scanoptions->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+            (engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)) {
+            status = CL_EMAXSIZE;
+            goto done;
+        }
         cli_dbgmsg("cl_scandesc_callback: File too large (" STDu64 " bytes), ignoring\n", (uint64_t)sb.st_size);
         if (scanoptions->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX) {
             if (engine->cb_virus_found) {
@@ -6717,6 +6801,13 @@ cl_error_t cl_scandesc_ex(
         (void)cli_basename(filename, strlen(filename), &filename_base, true /* posix_support_backslash_pathsep */);
     }
 
+#if defined(C_LINUX) || defined(C_DARWIN)
+    if ((engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) && sb.st_size > 8 * 1024 * 1024) {
+        map = fmap_snapshot(desc, (size_t)sb.st_size, engine->tmpdir, filename_base, filename, engine->maxscantime, 0, &status);
+        if (!map)
+            goto done;
+    } else
+#endif
     if (NULL == (map = fmap_new(desc, 0, sb.st_size, filename_base, filename))) {
         cli_errmsg("CRITICAL: fmap_new() failed\n");
         status = CL_EMEM;
@@ -6811,6 +6902,13 @@ cl_error_t cl_scanmap_ex(
     const char *file_type_hint,
     char **file_type_out)
 {
+    if (scanned_out)
+        *scanned_out = 0;
+    if (verdict_out)
+        *verdict_out = CL_VERDICT_NOTHING_FOUND;
+    if (last_alert_out)
+        *last_alert_out = NULL;
+
     if (!engine || !scanoptions)
         return CL_ENULLARG;
     if ((engine->dboptions & CL_DB_RAW_LITERAL) ||
@@ -6818,6 +6916,9 @@ cl_error_t cl_scanmap_ex(
         return CL_EARG;
 
     if ((engine->maxfilesize > 0) && (map->len > engine->maxfilesize)) {
+        if ((scanoptions->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
+            (engine->engine_options & ENGINE_OPTIONS_LARGE_FILES))
+            return CL_EMAXSIZE;
         cli_dbgmsg("cl_scandesc_callback: File too large (%zu bytes), ignoring\n", map->len);
         if (scanoptions->heuristic & CL_SCAN_HEURISTIC_EXCEEDS_MAX) {
             if (engine->cb_virus_found) {

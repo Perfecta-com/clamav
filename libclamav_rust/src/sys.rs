@@ -433,6 +433,8 @@ pub struct cl_fmap {
     pub bitmap: *mut u64,
     pub name: *mut ::std::os::raw::c_char,
     pub path: *mut ::std::os::raw::c_char,
+    pub file_backed_length: usize,
+    pub file_backed_started_us: u64,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -856,7 +858,7 @@ pub struct cli_hashset {
 pub struct cli_subsig_matches {
     pub last: u32,
     pub next: u32,
-    pub offsets: [u32; 16usize],
+    pub offsets: [u64; 16usize],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -867,17 +869,17 @@ pub struct cli_lsig_matches {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct cli_ac_data {
-    pub offmatrix: *mut *mut *mut u32,
+    pub offmatrix: *mut *mut *mut u64,
     pub partsigs: u32,
     pub lsigs: u32,
     pub reloffsigs: u32,
-    pub lsigcnt: *mut *mut u32,
-    pub lsigsuboff_last: *mut *mut u32,
-    pub lsigsuboff_first: *mut *mut u32,
+    pub lsigcnt: *mut *mut u64,
+    pub lsigsuboff_last: *mut *mut u64,
+    pub lsigsuboff_first: *mut *mut u64,
     pub lsig_matches: *mut *mut cli_lsig_matches,
     pub yr_matches: *mut u8,
-    pub offset: *mut u32,
-    pub macro_lastmatch: [u32; 32usize],
+    pub offset: *mut u64,
+    pub macro_lastmatch: [u64; 32usize],
     #[doc = " Hashset for versioninfo matching"]
     pub vinfo: *const cli_hashset,
     pub min_partno: u32,

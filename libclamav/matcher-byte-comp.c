@@ -460,7 +460,7 @@ cl_error_t cli_bcomp_scanbuf(const unsigned char *buffer, size_t buffer_length, 
     struct cli_bcomp_meta *bcomp = NULL;
     struct cli_ac_result *newres = NULL;
 
-    uint32_t evalcnt = 0;
+    uint64_t evalcnt = 0;
     uint64_t evalids = 0;
     char subsigid[3];
 

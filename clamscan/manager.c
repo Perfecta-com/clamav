@@ -320,6 +320,7 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
     const bool raw_zip = options && (options->general & CL_SCAN_GENERAL_RAW_ZIP);
     const bool raw_literal = raw_zip || (options && (options->general & CL_SCAN_GENERAL_RAW_LITERAL));
     uint64_t bytes_before = info.bytes_scanned;
+    uint64_t bytes_scanned = 0;
     int open_flags = O_RDONLY | O_BINARY;
 
 #if defined(C_LINUX) || defined(C_DARWIN)
@@ -487,7 +488,7 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
         filename,
         &verdict,
         &alert_name,
-        &info.bytes_scanned,
+        &bytes_scanned,
         engine, options,
         &data,
         hash_hint,
@@ -495,6 +496,9 @@ static void scanfile(const char *filename, struct cl_engine *engine, const struc
         hash_alg,
         file_type_hint,
         file_type_out);
+
+    info.bytes_scanned += bytes_scanned;
+    logg(LOGG_DEBUG, "Scanned %" PRIu64 " bytes from %s\n", bytes_scanned, filename);
 
     switch (verdict) {
         case CL_VERDICT_NOTHING_FOUND: {
@@ -812,6 +816,7 @@ static void scandirs(const char *dirname, struct cl_engine *engine, const struct
 static int scanstdin(const struct cl_engine *engine, const struct optstruct *opts, struct cl_scan_options *options)
 {
     cl_error_t ret;
+    uint64_t bytes_scanned = 0;
 
     size_t fsize           = 0;
     cl_verdict_t verdict   = CL_VERDICT_NOTHING_FOUND;
@@ -891,7 +896,7 @@ static int scanstdin(const struct cl_engine *engine, const struct optstruct *opt
         filename,
         &verdict,
         &alert_name,
-        &info.bytes_scanned,
+        &bytes_scanned,
         engine,
         options,
         &data,
@@ -900,6 +905,9 @@ static int scanstdin(const struct cl_engine *engine, const struct optstruct *opt
         hash_alg,
         file_type_hint,
         file_type_out);
+
+    info.bytes_scanned += bytes_scanned;
+    logg(LOGG_DEBUG, "Scanned %" PRIu64 " bytes from stdin\n", bytes_scanned);
 
     switch (verdict) {
         case CL_VERDICT_NOTHING_FOUND: {
@@ -1481,6 +1489,13 @@ int scanmanager(const struct optstruct *opts)
         goto done;
     }
 
+    if (optget(opts, "large-files")->enabled &&
+        cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 1) != CL_SUCCESS) {
+        logg(LOGG_ERROR, "Large-file mode requires 64-bit Linux or macOS.\n");
+        ret = 2;
+        goto done;
+    }
+
     cl_engine_set_clcb_virus_found(engine, clamscan_virus_found_cb);
 
     if (isatty(fileno(stdout)) &&
@@ -1902,6 +1917,8 @@ int scanmanager(const struct optstruct *opts)
     }
 
     /* set scan options */
+    if (optget(opts, "strict-coverage")->enabled)
+        options.general |= CL_SCAN_GENERAL_STRICT_COVERAGE;
     if (optget(opts, "allmatch")->enabled) {
         options.general |= CL_SCAN_GENERAL_ALLMATCHES;
     }

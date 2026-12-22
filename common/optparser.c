@@ -266,6 +266,10 @@ const struct clam_option __clam_options[] = {
 #endif
 
     /* config file/cmdline options */
+    {"LargeFiles", "large-files", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "Enable file-backed scanning up to 50 GiB on 64-bit Linux and macOS, with strict coverage. Large binary, plain ASCII and ZIP inputs are supported. Other large parser types and unrepresentable legacy bytecode requests return errors. Set file, scan, PCRE and script-normalization limits explicitly.", "no"},
+
+    {"StrictCoverage", "strict-coverage", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "Return errors when parsing, matching or a scan limit prevents complete coverage. Use the verified native ZIP64 reader for stored and deflated members.", "no"},
+
     {"AlertExceedsMax", "alert-exceeds-max", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "", ""},
 
     {"CacheSize", "cache-size", 0, CLOPT_TYPE_NUMBER, MATCH_NUMBER, CLI_DEFAULT_CACHE_SIZE, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "Number of entries the cache can store.", "65536"},
