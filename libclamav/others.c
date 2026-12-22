@@ -997,6 +997,12 @@ struct cl_settings *cl_engine_settings_copy(const struct cl_engine *engine)
     settings->ac_mindepth         = engine->ac_mindepth;
     settings->ac_maxdepth         = engine->ac_maxdepth;
     settings->tmpdir              = engine->tmpdir ? strdup(engine->tmpdir) : NULL;
+    settings->certs_directory     = engine->certs_directory ? strdup(engine->certs_directory) : NULL;
+    if (engine->certs_directory && !settings->certs_directory) {
+        free(settings->tmpdir);
+        free(settings);
+        return NULL;
+    }
     settings->keeptmp             = engine->keeptmp;
     settings->maxscantime         = engine->maxscantime;
     settings->maxscansize         = engine->maxscansize;
@@ -1079,6 +1085,12 @@ cl_error_t cl_engine_settings_apply(struct cl_engine *engine, const struct cl_se
         engine->tmpdir = NULL;
     }
 
+    if (settings->certs_directory) {
+        cl_error_t status = cl_engine_set_str(engine, CL_ENGINE_CVDCERTSDIR, settings->certs_directory);
+        if (status != CL_SUCCESS)
+            return status;
+    }
+
     if (engine->pua_cats)
         MPOOL_FREE(engine->mempool, engine->pua_cats);
     if (settings->pua_cats) {
@@ -1124,6 +1136,7 @@ cl_error_t cl_engine_settings_free(struct cl_settings *settings)
 
     free(settings->tmpdir);
     free(settings->pua_cats);
+    free(settings->certs_directory);
     free(settings);
     return CL_SUCCESS;
 }

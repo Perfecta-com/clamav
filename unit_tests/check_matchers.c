@@ -299,6 +299,24 @@ START_TEST(test_pcre_eof_position_beyond_32_bits)
 END_TEST
 #endif
 
+START_TEST(test_engine_settings_preserve_certificate_directory)
+{
+    struct cl_engine *copy = cl_engine_new();
+    struct cl_settings *settings;
+    int error;
+
+    ck_assert_ptr_nonnull(copy);
+    ck_assert_int_eq(cl_engine_set_str((struct cl_engine *)ctx.engine, CL_ENGINE_CVDCERTSDIR, "test-certificates"), CL_SUCCESS);
+    settings = cl_engine_settings_copy(ctx.engine);
+    ck_assert_ptr_nonnull(settings);
+    ck_assert_int_eq(cl_engine_settings_apply(copy, settings), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_settings_free(settings), CL_SUCCESS);
+    ck_assert_str_eq(cl_engine_get_str(copy, CL_ENGINE_CVDCERTSDIR, &error), "test-certificates");
+    ck_assert_int_eq(error, CL_SUCCESS);
+    cl_engine_free(copy);
+}
+END_TEST
+
 START_TEST(test_ac_scanbuff)
 {
     struct cli_ac_data mdata;
@@ -876,6 +894,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_fmap_matcher_counts_overlap_once);
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
+    tcase_add_test(tc_matchers, test_engine_settings_preserve_certificate_directory);
     tcase_add_loop_test(tc_matchers, test_ac_multipart_offsets_beyond_32_bits, 0, 2);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);

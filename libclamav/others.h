@@ -424,6 +424,7 @@ struct cl_settings {
     uint32_t ac_mindepth;
     uint32_t ac_maxdepth;
     char *tmpdir;
+    char *certs_directory;
     uint32_t keeptmp;
     uint32_t maxscantime;
     uint64_t maxscansize;
