@@ -24,6 +24,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #include "clamav.h"
@@ -155,53 +156,91 @@ cl_error_t cli_bm_init(struct cli_matcher *root)
     return CL_SUCCESS;
 }
 
+/* Signature operands are still parsed by cli_caloff. Resolve EOF-relative
+ * positions here so a 64-bit file length is preserved in the BM matcher. */
+static cl_error_t bm_relative_offsets(struct cli_bm_patt *pattern, const struct cli_target_info *info,
+                                      cli_target_t target, uint64_t *minimum, uint64_t *maximum)
+{
+    cl_error_t ret;
+    uint32_t legacy_min, legacy_max;
+
+    *minimum = UINT64_MAX;
+    if (maximum)
+        *maximum = UINT64_MAX;
+    if (pattern->offdata[0] == CLI_OFF_EOF_MINUS) {
+        if (info->status != -1 && info->fsize >= 0 && (uint64_t)info->fsize >= pattern->offdata[1]) {
+            *minimum = (uint64_t)info->fsize - pattern->offdata[1];
+            if (maximum)
+                *maximum = *minimum + pattern->offdata[2];
+        }
+        return CL_SUCCESS;
+    }
+
+    ret = cli_caloff(NULL, info, target, pattern->offdata, &legacy_min, maximum ? &legacy_max : NULL);
+    if (ret == CL_SUCCESS && legacy_min != CLI_OFF_NONE) {
+        *minimum = legacy_min;
+        if (maximum)
+            *maximum = legacy_max;
+    }
+    return ret;
+}
+
+static int bm_compare_offsets(const void *left, const void *right)
+{
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
 cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *data, const struct cli_target_info *info)
 {
     cl_error_t ret;
     unsigned int i;
     struct cli_bm_patt *patt;
+    uint64_t file_size;
 
-    if (!root->bm_patterns) {
-        data->offtab = data->offset = NULL;
-        data->cnt = data->pos = 0;
-        return CL_SUCCESS;
-    }
-
+    data->offtab = data->offset = NULL;
     data->cnt = data->pos = 0;
-    data->offtab          = (uint32_t *)malloc(root->bm_patterns * sizeof(uint32_t));
+    if (!root->bm_patterns || info->fsize <= 0)
+        return CL_SUCCESS;
+
+    file_size = (uint64_t)info->fsize;
+    data->offtab = cli_max_calloc(root->bm_patterns, sizeof(*data->offtab));
     if (!data->offtab) {
         cli_errmsg("cli_bm_initoff: Can't allocate memory for data->offtab\n");
         return CL_EMEM;
     }
-    data->offset = (uint32_t *)malloc(root->bm_patterns * sizeof(uint32_t));
+
+    data->offset = cli_max_calloc(root->bm_patterns, sizeof(*data->offset));
     if (!data->offset) {
         cli_errmsg("cli_bm_initoff: Can't allocate memory for data->offset\n");
-        free(data->offtab);
+        cli_bm_freeoff(data);
         return CL_EMEM;
     }
+
     for (i = 0; i < root->bm_patterns; i++) {
+        uint64_t position;
         patt = root->bm_pattab[i];
         if (patt->offdata[0] == CLI_OFF_ABSOLUTE) {
-            data->offtab[data->cnt] = patt->offset_min + patt->prefix_length;
-            if (data->offtab[data->cnt] >= info->fsize)
-                continue;
-            data->cnt++;
-        } else if (CL_SUCCESS != (ret = cli_caloff(NULL, info, root->type, patt->offdata, &data->offset[patt->offset_min], NULL))) {
-            cli_errmsg("cli_bm_initoff: Can't calculate relative offset in signature for %s\n", patt->virname);
-            free(data->offtab);
-            free(data->offset);
-            return ret;
-        } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE) && (data->offset[patt->offset_min] + patt->length <= info->fsize)) {
-            if (!data->cnt || (data->offset[patt->offset_min] + patt->prefix_length != data->offtab[data->cnt - 1])) {
-                data->offtab[data->cnt] = data->offset[patt->offset_min] + patt->prefix_length;
-                if (data->offtab[data->cnt] >= info->fsize)
-                    continue;
-                data->cnt++;
+            position = patt->offset_min;
+        } else {
+            ret = bm_relative_offsets(patt, info, root->type, &position, NULL);
+            if (ret != CL_SUCCESS) {
+                cli_errmsg("cli_bm_initoff: Can't calculate relative offset in signature for %s\n", patt->virname);
+                cli_bm_freeoff(data);
+                return ret;
             }
+            data->offset[patt->offset_min] = position;
         }
+
+        if (position >= file_size || patt->prefix_length >= file_size - position)
+            continue;
+        position += patt->prefix_length;
+        if (!data->cnt || position != data->offtab[data->cnt - 1])
+            data->offtab[data->cnt++] = position;
     }
 
-    cli_qsort(data->offtab, data->cnt, sizeof(uint32_t), NULL);
+    qsort(data->offtab, data->cnt, sizeof(*data->offtab), bm_compare_offsets);
     return CL_SUCCESS;
 }
 
@@ -243,9 +282,10 @@ void cli_bm_free(struct cli_matcher *root)
     }
 }
 
-cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const char **virname, const struct cli_bm_patt **patt, const struct cli_matcher *root, uint32_t offset, const struct cli_target_info *info, struct cli_bm_off *offdata, cli_ctx *ctx)
+cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const char **virname, const struct cli_bm_patt **patt, const struct cli_matcher *root, uint64_t offset, const struct cli_target_info *info, struct cli_bm_off *offdata, cli_ctx *ctx)
 {
-    uint32_t i, j, off, off_min, off_max;
+    uint32_t i, j, off;
+    uint64_t off_min, off_max;
     uint8_t found, pchain, shift;
     uint16_t idx, idxchk;
     struct cli_bm_patt *p;
@@ -259,6 +299,8 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
 
     if (length < BM_MIN_LENGTH)
         return CL_CLEAN;
+    if (offset > UINT64_MAX - length)
+        return CL_EARG;
 
     i = BM_MIN_LENGTH - BM_BLOCK_SIZE;
     if (offdata) {
@@ -270,9 +312,9 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
             ;
         if (offdata->offtab[offdata->pos] < offset)
             offdata->pos++;
-        if (offdata->pos >= offdata->cnt)
+        if (offdata->pos >= offdata->cnt || offdata->offtab[offdata->pos] - offset >= length - i)
             return CL_CLEAN;
-        i += offdata->offtab[offdata->pos] - offset;
+        i += (uint32_t)(offdata->offtab[offdata->pos] - offset);
     }
     for (; i < length - BM_BLOCK_SIZE + 1;) {
         idx   = HASH(buffer[i], buffer[i + 1], buffer[i + 2]);
@@ -283,15 +325,15 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
             p      = root->bm_suffix[idx];
             if (p && p->cnt == 1 && p->pattern0 != prefix) {
                 if (offdata) {
-                    off = offset + i - BM_MIN_LENGTH + BM_BLOCK_SIZE;
-                    for (; offdata->pos < offdata->cnt && off >= offdata->offtab[offdata->pos]; offdata->pos++)
+                    uint64_t absolute = offset + (i - BM_MIN_LENGTH + BM_BLOCK_SIZE);
+                    for (; offdata->pos < offdata->cnt && absolute >= offdata->offtab[offdata->pos]; offdata->pos++)
                         ;
-                    if (offdata->pos == offdata->cnt || off >= offdata->offtab[offdata->pos]) {
+                    if (offdata->pos == offdata->cnt || offdata->offtab[offdata->pos] - absolute >= length - i) {
                         if (viruses_found)
                             return CL_VIRUS;
                         return CL_CLEAN;
                     }
-                    i += offdata->offtab[offdata->pos] - off;
+                    i += (uint32_t)(offdata->offtab[offdata->pos] - absolute);
                 } else {
                     i++;
                 }
@@ -321,7 +363,7 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                             p = p->next;
                             continue;
                         }
-                    } else if ((offdata->offset[p->offset_min] == CLI_OFF_NONE) || (offdata->offset[p->offset_min] != offset + off - p->prefix_length)) {
+                    } else if ((offdata->offset[p->offset_min] == UINT64_MAX) || (offdata->offset[p->offset_min] != offset + off - p->prefix_length)) {
                         p = p->next;
                         continue;
                     }
@@ -365,19 +407,21 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                                 p = p->next;
                                 continue;
                             }
-                            ret = cli_caloff(NULL, info, root->type, p->offdata, &off_min, &off_max);
+                            ret = bm_relative_offsets(p, info, root->type, &off_min, &off_max);
                             if (ret != CL_SUCCESS) {
                                 cli_errmsg("cli_bm_scanbuff: Can't calculate relative offset in signature for %s\n", p->virname);
                                 return ret;
                             }
                         } else {
-                            off_min = p->offset_min;
+                            off_min = p->offset_min == CLI_OFF_NONE ? UINT64_MAX : p->offset_min;
                             off_max = p->offset_max;
                         }
-                        off = offset + i - p->prefix_length - BM_MIN_LENGTH + BM_BLOCK_SIZE;
-                        if (off_min == CLI_OFF_NONE || off_max < off || off_min > off) {
-                            p = p->next;
-                            continue;
+                        {
+                            uint64_t absolute = offset + (i - p->prefix_length - BM_MIN_LENGTH + BM_BLOCK_SIZE);
+                            if (off_min == UINT64_MAX || absolute < off_min || absolute > off_max) {
+                                p = p->next;
+                                continue;
+                            }
                         }
                     }
 
@@ -404,16 +448,16 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
         }
 
         if (offdata) {
-            off = offset + i - BM_MIN_LENGTH + BM_BLOCK_SIZE;
-            for (; offdata->pos < offdata->cnt && off >= offdata->offtab[offdata->pos]; offdata->pos++)
+            uint64_t absolute = offset + (i - BM_MIN_LENGTH + BM_BLOCK_SIZE);
+            for (; offdata->pos < offdata->cnt && absolute >= offdata->offtab[offdata->pos]; offdata->pos++)
                 ;
-            if (offdata->pos == offdata->cnt || off >= offdata->offtab[offdata->pos]) {
+            if (offdata->pos == offdata->cnt || offdata->offtab[offdata->pos] - absolute >= length - i) {
                 if (viruses_found > 0) {
                     return CL_VIRUS;
                 }
                 return CL_CLEAN;
             }
-            i += offdata->offtab[offdata->pos] - off;
+            i += (uint32_t)(offdata->offtab[offdata->pos] - absolute);
         } else {
             i += shift;
         }

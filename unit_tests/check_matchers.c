@@ -543,6 +543,43 @@ START_TEST(test_bm_scanbuff)
 }
 END_TEST
 
+START_TEST(test_bm_eof_position_beyond_32_bits)
+{
+    const uint64_t file_size = UINT64_C(50000000000);
+    const unsigned char payload[] = {0xaa, 0xbb, 0xde, 0xad, 0xbe, 0xef};
+    struct cli_target_info info = {0};
+    uint64_t match_position = file_size - 4;
+    struct cli_matcher *root = ctx.engine->root[0];
+    struct cli_bm_off indexed = {0};
+    struct cli_bm_off *offsets = NULL;
+    const char *name = NULL;
+
+    if (sizeof(info.fsize) < 8)
+        return;
+    info.fsize = (off_t)file_size;
+    ck_assert_ptr_nonnull(root);
+    root->bm_offmode = _i;
+    ck_assert_int_eq(cli_bm_init(root), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "WideEOF", "deadbeef",
+                                                  0, 0, 0, "EOF-4", NULL, 0), CL_SUCCESS);
+
+    if (_i) {
+        indexed.offset = &match_position;
+        indexed.offtab = &match_position;
+        indexed.cnt = 1;
+        offsets = &indexed;
+    }
+    ck_assert_int_eq(cli_bm_scanbuff(payload, sizeof(payload), &name, NULL, root,
+                                   file_size - sizeof(payload), &info, offsets, NULL), CL_VIRUS);
+    ck_assert_ptr_nonnull(name);
+
+    name = NULL;
+    ck_assert_int_eq(cli_bm_scanbuff(payload, sizeof(payload), &name, NULL, root,
+                                   (uint32_t)(file_size - sizeof(payload)), &info, offsets, NULL), CL_CLEAN);
+    ck_assert_ptr_null(name);
+}
+END_TEST
+
 START_TEST(test_bm_scanbuff_allscan)
 {
     struct cli_matcher *root;
@@ -768,6 +805,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff);
+    tcase_add_loop_test(tc_matchers, test_bm_eof_position_beyond_32_bits, 0, 2);
     tcase_add_test(tc_matchers, test_pcre_scanbuff);
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);
