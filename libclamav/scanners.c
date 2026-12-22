@@ -6430,7 +6430,9 @@ done:
                    ctx.release_stats.bytes, ctx.release_stats.last_errno);
     }
     if (map->release_stats == &ctx.release_stats) {
-        /* The map outlives the scan context, so hand the counts back to it. */
+        /* The map outlives the scan context, so hand the counts back to it.
+         * Known limit: if a callback rescans this map, the outer scan's later
+         * releases are counted on the map and are missing from its report. */
         map->own_release_stats.attempts += ctx.release_stats.attempts;
         map->own_release_stats.successes += ctx.release_stats.successes;
         map->own_release_stats.failures += ctx.release_stats.failures;
