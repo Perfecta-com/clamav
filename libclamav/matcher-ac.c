@@ -1722,7 +1722,7 @@ cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *dat
         patt = root->ac_reloff[i];
         if (!info) {
             data->offset[patt->offset_min] = CLI_OFF_NONE_WIDE;
-        } else if (CL_SUCCESS != (ret = cli_caloff_wide(patt->offdata, info, root->type, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
+        } else if (CL_SUCCESS != (ret = cli_caloff_wide(patt->offdata, info, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
             cli_errmsg("cli_ac_caloff: Can't calculate relative offset in signature for %s\n",
                        patt->virname ? patt->virname : "<logical subsignature>");
             return ret;

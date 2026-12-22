@@ -1736,11 +1736,11 @@ int32_t cli_bcapi_input_switch(struct cli_bc_ctx *ctx, int32_t extracted_file)
             return 0;
         }
 
-        /* Free the fmap used for the extracted file */
-        fmap_free(ctx->fmap);
-
-        /* Restore pointer to original fmap */
-        cli_bytecode_context_setfile(ctx, ctx->save_map);
+        /* Validate restoration before releasing the active input. */
+        map = ctx->fmap;
+        if (cli_bytecode_context_setfile(ctx, ctx->save_map) != CL_SUCCESS)
+            return -1;
+        fmap_free(map);
         ctx->save_map = NULL;
 
         ctx->extracted_file_input = 0;
@@ -1767,9 +1767,17 @@ int32_t cli_bcapi_input_switch(struct cli_bc_ctx *ctx, int32_t extracted_file)
             return -1;
         }
 
-        /* Save off pointer to original fmap */
+        /* Keep the original input if the extracted file exceeds the ABI. */
+        if (map->len > INT32_MAX) {
+            fmap_free(map);
+            return -1;
+        }
         ctx->save_map = ctx->fmap;
-        cli_bytecode_context_setfile(ctx, map);
+        if (cli_bytecode_context_setfile(ctx, map) != CL_SUCCESS) {
+            ctx->save_map = NULL;
+            fmap_free(map);
+            return -1;
+        }
 
         ctx->extracted_file_input = 1;
         cli_dbgmsg("bytecode api: input switched to extracted file\n");

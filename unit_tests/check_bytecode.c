@@ -167,6 +167,28 @@ static void runtest(const char *file, uint64_t expected, int fail, int nojit,
         close(fdin);
 }
 
+START_TEST(test_bytecode_input_range_preserves_context)
+{
+    struct cli_bc_ctx ctx = {0};
+    fmap_t small = {0}, large = {0};
+
+    small.len = 16;
+    large.len = (size_t)INT32_MAX + 1;
+    ck_assert_int_eq(cli_bytecode_context_setfile(&ctx, &small), CL_SUCCESS);
+    ck_assert_int_eq(cli_bytecode_context_setfile(&ctx, &large), CL_EMAXSIZE);
+    ck_assert_ptr_eq(ctx.fmap, &small);
+    ck_assert_uint_eq(ctx.file_size, small.len);
+    ck_assert_ptr_eq(ctx.hooks.filesize, &ctx.file_size);
+    ck_assert_int_eq(cli_bytecode_context_setfile(&ctx, NULL), CL_ENULLARG);
+    ck_assert_ptr_eq(ctx.fmap, &small);
+    if (SIZE_MAX > UINT32_MAX) {
+        large.len = UINT64_C(50000000000);
+        ck_assert_int_eq(cli_bytecode_context_setfile(&ctx, &large), CL_EMAXSIZE);
+        ck_assert_ptr_eq(ctx.fmap, &small);
+    }
+}
+END_TEST
+
 START_TEST(test_retmagic_jit)
 {
     cl_init(CL_INIT_DEFAULT);
@@ -607,6 +629,7 @@ Suite *test_bytecode_suite(void)
     tcase_add_test(tc_cli_arith, test_bswap_jit);
     tcase_add_test(tc_cli_arith, test_inflate_jit);
 
+    tcase_add_test(tc_cli_arith, test_bytecode_input_range_preserves_context);
     tcase_add_test(tc_cli_arith, test_arith_int);
     tcase_add_test(tc_cli_arith, test_apicalls_int);
     tcase_add_test(tc_cli_arith, test_apicalls2_int);

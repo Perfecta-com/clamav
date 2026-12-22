@@ -2811,8 +2811,13 @@ cl_error_t cli_bytecode_done(struct cli_all_bc *allbc)
 
 cl_error_t cli_bytecode_context_setfile(struct cli_bc_ctx *ctx, fmap_t *map)
 {
+    if (!ctx || !map)
+        return CL_ENULLARG;
+    if (map->len > INT32_MAX)
+        return CL_EMAXSIZE;
+
     ctx->fmap           = map;
-    ctx->file_size      = map->len;
+    ctx->file_size      = (uint32_t)map->len;
     ctx->hooks.filesize = &ctx->file_size;
     return CL_SUCCESS;
 }
@@ -2842,7 +2847,11 @@ cl_error_t cli_bytecode_runlsig(cli_ctx *cctx, struct cli_target_info *tinfo,
     ctx.hooks.match_counts  = lsigcnt;
     ctx.hooks.match_offsets = lsigsuboff;
     cli_bytecode_context_setctx(&ctx, cctx);
-    cli_bytecode_context_setfile(&ctx, map);
+    ret = cli_bytecode_context_setfile(&ctx, map);
+    if (ret != CL_SUCCESS) {
+        bytecode_context_reset(&ctx);
+        return ret;
+    }
     if (tinfo && tinfo->status == 1) {
         ctx.sections = tinfo->exeinfo.sections;
         memset(&pehookdata, 0, sizeof(pehookdata));
@@ -2905,9 +2914,14 @@ cl_error_t cli_bytecode_runhook(cli_ctx *cctx, const struct cl_engine *engine, s
     if (!cctx)
         return CL_ENULLARG;
 
+    if (!hooks_cnt)
+        return CL_SUCCESS;
+
     cli_dbgmsg("Bytecode executing hook id %u (%u hooks)\n", id, hooks_cnt);
     /* restore match counts */
-    cli_bytecode_context_setfile(ctx, map);
+    ret = cli_bytecode_context_setfile(ctx, map);
+    if (ret != CL_SUCCESS)
+        return ret;
     ctx->hooks.match_counts  = ctx->lsigcnt;
     ctx->hooks.match_offsets = ctx->lsigoff;
     for (i = 0; i < hooks_cnt; i++) {

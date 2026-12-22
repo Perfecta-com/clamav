@@ -482,7 +482,7 @@ cl_error_t cli_pcre_recaloff(struct cli_matcher *root, struct cli_pcre_off *data
             data->offset[i] = pm->offdata[1];
             data->shift[i]  = pm->offdata[2];
         } else {
-            ret = cli_caloff_wide(pm->offdata, info, root->type, &data->offset[i], &endoff);
+            ret = cli_caloff_wide(pm->offdata, info, &data->offset[i], &endoff);
             if (ret != CL_SUCCESS) {
                 cli_errmsg("cli_pcre_recaloff: cannot recalculate relative offset for signature\n");
                 free(data->shift);

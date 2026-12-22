@@ -195,7 +195,7 @@ cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *dat
         if (patt->offdata[0] == CLI_OFF_ABSOLUTE) {
             position = patt->offset_min;
         } else {
-            ret = cli_caloff_wide(patt->offdata, info, root->type, &position, NULL);
+            ret = cli_caloff_wide(patt->offdata, info, &position, NULL);
             if (ret != CL_SUCCESS) {
                 cli_errmsg("cli_bm_initoff: Can't calculate relative offset in signature for %s\n", patt->virname);
                 cli_bm_freeoff(data);
@@ -378,7 +378,7 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                                 p = p->next;
                                 continue;
                             }
-                            ret = cli_caloff_wide(p->offdata, info, root->type, &off_min, &off_max);
+                            ret = cli_caloff_wide(p->offdata, info, &off_min, &off_max);
                             if (ret != CL_SUCCESS) {
                                 cli_errmsg("cli_bm_scanbuff: Can't calculate relative offset in signature for %s\n", p->virname);
                                 return ret;

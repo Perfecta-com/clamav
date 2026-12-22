@@ -365,7 +365,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
  */
 cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info);
 
-cl_error_t cli_caloff_wide(uint32_t *offdata, const struct cli_target_info *info, cli_target_t target, uint64_t *minimum, uint64_t *maximum);
+cl_error_t cli_caloff_wide(uint32_t *offdata, const struct cli_target_info *info, uint64_t *minimum, uint64_t *maximum);
 cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cli_target_t target, uint32_t *offdata, uint32_t *offset_min, uint32_t *offset_max);
 
 /**

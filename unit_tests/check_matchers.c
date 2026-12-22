@@ -672,6 +672,36 @@ START_TEST(test_bm_eof_position_beyond_32_bits)
 }
 END_TEST
 
+START_TEST(test_bm_relative_offsets_do_not_wrap)
+{
+    static const char *expressions[] = {"EP+64", "SL+64", "S0+64", "EP-64", "SL+64", "SE0"};
+    const unsigned char payload[] = {0xde, 0xad, 0xbe, 0xef};
+    struct cli_target_info info = {0};
+    struct cli_exe_section section = {0};
+    struct cli_matcher *root = ctx.engine->root[0];
+    const uint64_t position = _i == 3 ? (uint64_t)UINT32_MAX - 31 : (uint64_t)UINT32_MAX + 48;
+    const char *name = NULL;
+
+    info.fsize = UINT64_C(50000000000);
+    info.status = 1;
+    info.exeinfo.ep = _i == 3 ? 32 : UINT32_MAX - 16;
+    section.raw = UINT32_MAX - 16;
+    section.rsz = 64;
+    info.exeinfo.sections = &section;
+    info.exeinfo.nsections = _i == 4 ? 0 : 1;
+    root->type = TARGET_PE;
+    ck_assert_int_eq(cli_bm_init(root), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.RelativeWide", "deadbeef",
+                                                  0, 0, 0, expressions[_i], NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_bm_scanbuff(payload, sizeof(payload), &name, NULL, root,
+                                   position, &info, NULL, NULL), (_i < 3 || _i == 5) ? CL_VIRUS : CL_CLEAN);
+    name = NULL;
+    ck_assert_int_eq(cli_bm_scanbuff(payload, sizeof(payload), &name, NULL, root,
+                                   (uint32_t)position, &info, NULL, NULL), CL_CLEAN);
+    ck_assert_ptr_null(name);
+}
+END_TEST
+
 START_TEST(test_bm_scanbuff_allscan)
 {
     struct cli_matcher *root;
@@ -939,6 +969,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff);
     tcase_add_loop_test(tc_matchers, test_bm_eof_position_beyond_32_bits, 0, 2);
+    tcase_add_loop_test(tc_matchers, test_bm_relative_offsets_do_not_wrap, 0, 6);
     tcase_add_test(tc_matchers, test_pcre_scanbuff);
 #if defined(HAVE_SYS_MMAN_H) && defined(MAP_ANONYMOUS)
     tcase_add_test(tc_matchers, test_pcre_eof_position_beyond_32_bits);

@@ -346,33 +346,63 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t 
  * offdata[2]: max shift
  * offdata[3]: section number
  */
-/* Signature operands are still parsed by cli_caloff. Resolve EOF-relative
- * positions separately to preserve a 64-bit file length. */
+/* Parsed operands describe signature syntax. Resolved file positions need
+ * separate storage so addition and subtraction cannot wrap at 4 GiB. */
 cl_error_t cli_caloff_wide(uint32_t *offdata, const struct cli_target_info *info,
-                           cli_target_t target, uint64_t *minimum, uint64_t *maximum)
+                           uint64_t *minimum, uint64_t *maximum)
 {
-    cl_error_t ret;
-    uint32_t legacy_min, legacy_max;
+    uint64_t base, end = 0;
+    uint32_t section;
+
+    if (!offdata || !info || !minimum)
+        return CL_ENULLARG;
 
     *minimum = CLI_OFF_NONE_WIDE;
     if (maximum)
         *maximum = CLI_OFF_NONE_WIDE;
-    if (offdata[0] == CLI_OFF_EOF_MINUS) {
-        if (info->status != -1 && info->fsize >= 0 && (uint64_t)info->fsize >= offdata[1]) {
-            *minimum = (uint64_t)info->fsize - offdata[1];
-            if (maximum)
-                *maximum = *minimum + offdata[2];
-        }
+    if (info->status == -1 || info->fsize < 0)
         return CL_SUCCESS;
+
+    switch (offdata[0]) {
+        case CLI_OFF_EOF_MINUS:
+            if ((uint64_t)info->fsize < offdata[1])
+                return CL_SUCCESS;
+            base = (uint64_t)info->fsize - offdata[1];
+            break;
+        case CLI_OFF_EP_PLUS:
+            base = (uint64_t)info->exeinfo.ep + offdata[1];
+            break;
+        case CLI_OFF_EP_MINUS:
+            if (info->exeinfo.ep < offdata[1])
+                return CL_SUCCESS;
+            base = (uint64_t)info->exeinfo.ep - offdata[1];
+            break;
+        case CLI_OFF_SL_PLUS:
+        case CLI_OFF_SX_PLUS:
+        case CLI_OFF_SE:
+            if (!info->exeinfo.sections || !info->exeinfo.nsections)
+                return CL_SUCCESS;
+            section = offdata[0] == CLI_OFF_SL_PLUS ? info->exeinfo.nsections - 1 : offdata[3];
+            if (section >= info->exeinfo.nsections)
+                return CL_SUCCESS;
+            base = info->exeinfo.sections[section].raw;
+            if (offdata[0] == CLI_OFF_SE)
+                end = info->exeinfo.sections[section].rsz;
+            else
+                base += offdata[1];
+            break;
+        case CLI_OFF_VERSION:
+            if (maximum)
+                *minimum = *maximum = CLI_OFF_ANY;
+            return CL_SUCCESS;
+        default:
+            return CL_EARG;
     }
 
-    ret = cli_caloff(NULL, info, target, offdata, &legacy_min, maximum ? &legacy_max : NULL);
-    if (ret == CL_SUCCESS && legacy_min != CLI_OFF_NONE) {
-        *minimum = legacy_min;
-        if (maximum)
-            *maximum = legacy_max;
-    }
-    return ret;
+    *minimum = base;
+    if (maximum)
+        *maximum = base + end + offdata[2];
+    return CL_SUCCESS;
 }
 
 cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cli_target_t target, uint32_t *offdata, uint32_t *offset_min, uint32_t *offset_max)
