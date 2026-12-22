@@ -1030,7 +1030,8 @@ fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *
         goto done;
     }
 #if HAVE_MADVISE
-    (void)madvise(view, length, MADV_SEQUENTIAL);
+    if (madvise(view, length, MADV_SEQUENTIAL) != 0)
+        cli_dbgmsg("fmap_snapshot: sequential advice failed, errno %d\n", errno);
 #endif
     map = fmap_open_memory(view, length, name);
     if (!map) {
@@ -1050,6 +1051,7 @@ fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *
     map->handle_is_fd = true;
     map->file_backed_length = length;
     map->file_backed_started_us = started_us;
+    map->release_stats          = &map->own_release_stats;
     map->unmap = snapshot_unmap;
     view = MAP_FAILED;
     output = -1;
@@ -1070,9 +1072,29 @@ done:
 }
 #endif
 
+#if (defined(C_LINUX) || defined(C_DARWIN)) && HAVE_MADVISE && defined(MADV_DONTNEED)
+#define FMAP_PAGE_RELEASE 1
+#endif
+
+static fmap_advice_fn release_advice_override;
+
+bool fmap_release_compiled(void)
+{
+#ifdef FMAP_PAGE_RELEASE
+    return true;
+#else
+    return false;
+#endif
+}
+
+void fmap_set_release_advice_for_test(fmap_advice_fn advice)
+{
+    release_advice_override = advice;
+}
+
 void fmap_release_snapshot_pages(fmap_t *map, size_t at, size_t length)
 {
-#if (defined(C_LINUX) || defined(C_DARWIN)) && HAVE_MADVISE && defined(MADV_DONTNEED)
+#ifdef FMAP_PAGE_RELEASE
     size_t begin, end, remainder, page_size;
 
     /* Caller memory may be writable anonymous memory. Only the immutable,
@@ -1098,7 +1120,23 @@ void fmap_release_snapshot_pages(fmap_t *map, size_t at, size_t length)
     if (end > begin) {
         /* Advice is optional: failure must not turn unread data into a clean
          * result, change coverage, or prevent the normal scan from continuing. */
-        (void)madvise((char *)map->data + begin, end - begin, MADV_DONTNEED);
+        void *address = (char *)map->data + begin;
+        int result    = release_advice_override ? release_advice_override(address, end - begin, MADV_DONTNEED)
+                                                : madvise(address, end - begin, MADV_DONTNEED);
+        int error     = result ? errno : 0;
+
+        if (map->release_stats) {
+            map->release_stats->attempts++;
+            if (result) {
+                map->release_stats->failures++;
+                map->release_stats->last_errno = error;
+            } else {
+                map->release_stats->successes++;
+                map->release_stats->bytes += end - begin;
+            }
+        }
+        cli_dbgmsg("fmap_release_snapshot_pages: offset=%zu length=%zu mapped=%zu result=%d errno=%d\n",
+                   begin, end - begin, map->file_backed_length, result, error);
     }
 #else
     UNUSEDPARAM(map);

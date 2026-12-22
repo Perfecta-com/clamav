@@ -296,6 +296,8 @@ CLAMAV_PRIVATE {
     free_duplicate_fmap;
     fmap_snapshot;
     fmap_release_snapshot_pages;
+    fmap_release_compiled;
+    fmap_set_release_advice_for_test;
     cli_add_content_match_pattern;
     cli_dbgmsg;
     cli_dbgmsg_no_inline;

@@ -199,6 +199,7 @@ typedef struct cli_ctx_tag {
     struct timeval time_limit;
     bool limit_exceeded; /* To guard against alerting on limits exceeded more than once, or storing that in the JSON metadata more than once. */
     bool abort_scan;     /* So we can guarantee a scan is aborted, even if CL_ETIMEOUT/etc. status is lost in the scan recursion stack. */
+    struct fmap_release_stats release_stats; /* Page release outcomes across this scan's snapshots. */
 } cli_ctx;
 
 typedef struct {

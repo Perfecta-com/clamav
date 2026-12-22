@@ -1438,6 +1438,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
             consumed = consumed >= ctx->fmap->nested_offset ? consumed - ctx->fmap->nested_offset : 0;
             if (consumed >= release_attempted &&
                 (consumed - release_attempted >= 8 * 1024 * 1024 || bytes < SCANBUFF)) {
+                cli_dbgmsg("cli_scan_fmap: releasing consumed range %zu-%zu, scanned through %zu\n",
+                           release_attempted, consumed, (size_t)offset + bytes);
                 fmap_release_snapshot_pages(ctx->fmap, release_attempted, consumed - release_attempted);
                 /* Do not retry failed optional advice for every scan buffer. */
                 release_attempted = consumed;

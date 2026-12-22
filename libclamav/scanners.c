@@ -2765,6 +2765,8 @@ static cl_error_t cli_scanscript(cli_ctx *ctx)
             new_map = fmap_snapshot(ofd, normalized_stat.st_size, ctx->engine->tmpdir, NULL, tmpname,
                                      ctx->engine->maxscantime,
                                      ctx->time_limit.tv_sec ? (uint64_t)ctx->time_limit.tv_sec * 1000000 + ctx->time_limit.tv_usec : 0, &ret);
+            if (new_map)
+                new_map->release_stats = &ctx->release_stats;
         } else
 #endif
         new_map = fmap_new(ofd, 0, 0, NULL, tmpname);
@@ -5737,6 +5739,7 @@ cl_error_t cli_magic_scan_desc_type(int desc, const char *filepath, cli_ctx *ctx
                                 ctx->time_limit.tv_sec ? (uint64_t)ctx->time_limit.tv_sec * 1000000 + ctx->time_limit.tv_usec : 0, &status);
         if (!new_map)
             goto done;
+        new_map->release_stats = &ctx->release_stats;
     } else
 #endif
     new_map = fmap_new(desc, 0, sb.st_size, name, filepath);
@@ -6094,6 +6097,9 @@ static cl_error_t scan_common(
 
     // ctx was memset, so recursion_level starts at 0.
     ctx.recursion_stack[ctx.recursion_level].fmap = map;
+    if (map->file_backed_length) {
+        map->release_stats = &ctx.release_stats;
+    }
     ctx.recursion_stack[ctx.recursion_level].size = map->len;
     ctx.recursion_stack[ctx.recursion_level].type = CL_TYPE_ANY;
     ctx.fmap                                      = ctx.recursion_stack[ctx.recursion_level].fmap;
@@ -6417,6 +6423,23 @@ static cl_error_t scan_common(
     }
 
 done:
+
+    if ((NULL != ctx.engine) && (ctx.engine->engine_options & ENGINE_OPTIONS_LARGE_FILES)) {
+        cli_dbgmsg("Snapshot page release: attempts=%zu successes=%zu failures=%zu bytes=%zu last_errno=%d\n",
+                   ctx.release_stats.attempts, ctx.release_stats.successes, ctx.release_stats.failures,
+                   ctx.release_stats.bytes, ctx.release_stats.last_errno);
+    }
+    if (map->release_stats == &ctx.release_stats) {
+        /* The map outlives the scan context, so hand the counts back to it. */
+        map->own_release_stats.attempts += ctx.release_stats.attempts;
+        map->own_release_stats.successes += ctx.release_stats.successes;
+        map->own_release_stats.failures += ctx.release_stats.failures;
+        map->own_release_stats.bytes += ctx.release_stats.bytes;
+        if (ctx.release_stats.failures) {
+            map->own_release_stats.last_errno = ctx.release_stats.last_errno;
+        }
+        map->release_stats = &map->own_release_stats;
+    }
 
     if (logg_initialized) {
         cli_logg_unsetup();

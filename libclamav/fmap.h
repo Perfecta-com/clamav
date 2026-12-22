@@ -42,6 +42,15 @@
 struct cl_fmap;
 typedef cl_fmap_t fmap_t;
 
+/* Outcomes of the optional page release advice on snapshot maps. */
+struct fmap_release_stats {
+    size_t attempts;
+    size_t successes;
+    size_t failures;
+    size_t bytes; /* bytes advised successfully */
+    int last_errno;
+};
+
 struct cl_fmap {
     /* handle interface */
     void *handle;
@@ -101,12 +110,23 @@ struct cl_fmap {
     char *path; /* path to the file/tempfile, if fmap was created from a file descriptor */
     size_t file_backed_length;
     uint64_t file_backed_started_us;
+    /* Where release outcomes are counted: the running scan, or own_release_stats. */
+    struct fmap_release_stats *release_stats;
+    struct fmap_release_stats own_release_stats;
 };
 
 /* Advise away whole pages in a consumed range of a private, stable snapshot.
  * This never invalidates pointers or changes the scan's logical byte budget.
  * Other map types and platforms without advisory support are unchanged. */
 void fmap_release_snapshot_pages(fmap_t *map, size_t at, size_t length);
+
+/* Whether this library was built with page release. */
+bool fmap_release_compiled(void);
+
+/* Replace the release advice call, so tests can force it to fail. NULL restores
+ * madvise. Not thread-safe; for unit tests only. */
+typedef int (*fmap_advice_fn)(void *address, size_t length, int advice);
+void fmap_set_release_advice_for_test(fmap_advice_fn advice);
 
 #if defined(C_LINUX) || defined(C_DARWIN)
 fmap_t *fmap_snapshot(int fd, size_t length, const char *directory, const char *name,
