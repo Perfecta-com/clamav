@@ -4,9 +4,11 @@
 Run clamscan tests.
 """
 
+import shlex
 import shutil
 import unittest
 import sys
+import tarfile
 from zipfile import ZIP_DEFLATED, ZipFile
 from pathlib import Path
 
@@ -49,6 +51,23 @@ class TC(testcase.TestCase):
             'ClamAV {}'.format(TC.version),
         ]
         self.verify_output(output.out, expected=expected_results)
+
+    @unittest.skipIf(sys.maxsize < 50_000_000_000, 'requires 64-bit file sizes')
+    def test_tar_reads_member_sizes_beyond_32_bits(self):
+        db = TC.path_tmp / 'tar-size.ndb'
+        db.write_text('Test.TarSize:0:*:4861726d6c657373546172436f6e74726f6c\n', encoding='ascii')
+
+        for size, tar_format in ((4_294_967_299, tarfile.USTAR_FORMAT),
+                                 (50_000_000_000, tarfile.GNU_FORMAT)):
+            with self.subTest(size=size):
+                member = tarfile.TarInfo('benign.txt')
+                member.size = size
+                archive = TC.path_tmp / f'tar-size-{size}.tar'
+                # Exercise the header parser without storing or scanning a giant member.
+                archive.write_bytes(member.tobuf(tar_format) + bytes(512))
+                args = ' '.join(shlex.quote(str(arg)) for arg in ('--debug', '-d', db, archive))
+                result = self.execute_command(f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} {args}')
+                self.assertIn(f'cli_untar: size = {size}\n', result.err + result.out)
 
     def test_weak_indicator_icon(self):
         self.step_name('Test icon (.ldb + .idb) weak indicator matching signatures')

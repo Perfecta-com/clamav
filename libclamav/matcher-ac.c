@@ -1137,11 +1137,11 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
     }
 }
 
-inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint32_t fileoffset, uint32_t length,
+inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint64_t fileoffset, uint32_t length,
                                        const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end, int rev);
-static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint32_t length, uint32_t fileoffset,
+static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint64_t fileoffset, uint32_t length,
                                     const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end);
-static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint32_t length, uint32_t fileoffset,
+static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint64_t fileoffset, uint32_t length,
                                    const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end);
 
 /* call only by ac_findmatch_special! Does not handle recursive specials */
@@ -1253,7 +1253,7 @@ static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uin
     }
 
 /* special handler */
-inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint32_t fileoffset, uint32_t length,
+inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint64_t fileoffset, uint32_t length,
                                        const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end, int rev)
 {
     int match, cmp;
@@ -1369,12 +1369,12 @@ inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t off
 
 /* state should reset on call, recursion depth = number of alternate specials */
 /* each loop iteration starts on the NEXT sequence to be validated */
-static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint32_t fileoffset, uint32_t length,
+static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint64_t fileoffset, uint32_t length,
                                     const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end)
 {
     int match = 0;
     uint16_t wc, i;
-    uint32_t filestart;
+    uint64_t filestart;
 
     /* backwards (prefix) validation, determines start */
     if (pattern->prefix && pattern->prefix_length[0]) {
@@ -1465,7 +1465,7 @@ static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, ui
 
 /* state should reset on call, recursion depth = number of alternate specials */
 /* each loop iteration starts on the NEXT sequence to validate */
-static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint32_t fileoffset, uint32_t length,
+static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint64_t fileoffset, uint32_t length,
                                    const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end)
 {
     int match;
@@ -1545,7 +1545,7 @@ static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uin
     return ac_backward_match_branch(buffer, offset - 1, offset, fileoffset, length, pattern, pattern->prefix_length[0] - 1, pattern->special_pattern - 1, start, end);
 }
 
-inline static int ac_findmatch(const unsigned char *buffer, uint32_t offset, uint32_t fileoffset, uint32_t length, const struct cli_ac_patt *pattern, uint32_t *start, uint32_t *end)
+inline static int ac_findmatch(const unsigned char *buffer, uint32_t offset, uint64_t fileoffset, uint32_t length, const struct cli_ac_patt *pattern, uint32_t *start, uint32_t *end)
 {
     int match;
     uint16_t specialcnt = pattern->special_pattern;
@@ -1574,18 +1574,18 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 
     data->reloffsigs = reloffsigs;
     if (reloffsigs) {
-        data->offset = (uint32_t *)malloc(reloffsigs * 2 * sizeof(uint32_t));
+        data->offset = cli_max_calloc(reloffsigs, 2 * sizeof(*data->offset));
         if (!data->offset) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offset\n");
             return CL_EMEM;
         }
         for (i = 0; i < reloffsigs * 2; i += 2)
-            data->offset[i] = CLI_OFF_NONE;
+            data->offset[i] = CLI_OFF_NONE_WIDE;
     }
 
     data->partsigs = partsigs;
     if (partsigs) {
-        data->offmatrix = (uint32_t ***)calloc(partsigs, sizeof(uint32_t **));
+        data->offmatrix = calloc(partsigs, sizeof(*data->offmatrix));
         if (!data->offmatrix) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offmatrix\n");
 
@@ -1650,8 +1650,8 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsig_matches\n");
             return CL_EMEM;
         }
-        data->lsigsuboff_last  = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
-        data->lsigsuboff_first = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
+        data->lsigsuboff_last  = calloc(lsigs, sizeof(*data->lsigsuboff_last));
+        data->lsigsuboff_first = calloc(lsigs, sizeof(*data->lsigsuboff_first));
         if (!data->lsigsuboff_last || !data->lsigsuboff_first) {
             free(data->lsig_matches);
             free(data->lsigsuboff_last);
@@ -1668,8 +1668,8 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)\n");
             return CL_EMEM;
         }
-        data->lsigsuboff_last[0]  = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        data->lsigsuboff_first[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
+        data->lsigsuboff_last[0]  = cli_max_calloc(lsigs, 64 * sizeof(**data->lsigsuboff_last));
+        data->lsigsuboff_first[0] = cli_max_calloc(lsigs, 64 * sizeof(**data->lsigsuboff_first));
         if (!data->lsigsuboff_last[0] || !data->lsigsuboff_first[0]) {
             free(data->lsig_matches);
             free(data->lsigsuboff_last[0]);
@@ -1689,20 +1689,20 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
             return CL_EMEM;
         }
         for (j = 0; j < 64; j++) {
-            data->lsigsuboff_last[0][j]  = CLI_OFF_NONE;
-            data->lsigsuboff_first[0][j] = CLI_OFF_NONE;
+            data->lsigsuboff_last[0][j]  = CLI_OFF_NONE_WIDE;
+            data->lsigsuboff_first[0][j] = CLI_OFF_NONE_WIDE;
         }
         for (i = 1; i < lsigs; i++) {
             data->lsigsuboff_last[i]  = data->lsigsuboff_last[0] + 64 * i;
             data->lsigsuboff_first[i] = data->lsigsuboff_first[0] + 64 * i;
             for (j = 0; j < 64; j++) {
-                data->lsigsuboff_last[i][j]  = CLI_OFF_NONE;
-                data->lsigsuboff_first[i][j] = CLI_OFF_NONE;
+                data->lsigsuboff_last[i][j]  = CLI_OFF_NONE_WIDE;
+                data->lsigsuboff_first[i][j] = CLI_OFF_NONE_WIDE;
             }
         }
     }
     for (i = 0; i < 32; i++)
-        data->macro_lastmatch[i] = CLI_OFF_NONE;
+        data->macro_lastmatch[i] = CLI_OFF_NONE_WIDE;
 
     data->min_partno = 1;
 
@@ -1721,13 +1721,13 @@ cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *dat
     for (i = 0; i < root->ac_reloff_num; i++) {
         patt = root->ac_reloff[i];
         if (!info) {
-            data->offset[patt->offset_min] = CLI_OFF_NONE;
-        } else if (CL_SUCCESS != (ret = cli_caloff(NULL, info, root->type, patt->offdata, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
+            data->offset[patt->offset_min] = CLI_OFF_NONE_WIDE;
+        } else if (CL_SUCCESS != (ret = cli_caloff_wide(patt->offdata, info, root->type, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
             cli_errmsg("cli_ac_caloff: Can't calculate relative offset in signature for %s\n",
                        patt->virname ? patt->virname : "<logical subsignature>");
             return ret;
-        } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE) && (data->offset[patt->offset_min] + patt->length[1] > info->fsize)) {
-            data->offset[patt->offset_min] = CLI_OFF_NONE;
+        } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE_WIDE) && (data->offset[patt->offset_min] + patt->length[1] > (uint64_t)info->fsize)) {
+            data->offset[patt->offset_min] = CLI_OFF_NONE_WIDE;
         }
     }
 
@@ -1839,18 +1839,18 @@ void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, ui
     mdata->lsigcnt[lsig_id][subsig_id]++;
 }
 
-cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint32_t realoff, int partial)
+cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint64_t realoff, int partial)
 {
     const struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsig_id];
     const struct cli_lsig_tdb *tdb    = &ac_lsig->tdb;
 
-    if (realoff != CLI_OFF_NONE) {
-        if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE) {
+    if (realoff != CLI_OFF_NONE_WIDE) {
+        if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE_WIDE) {
             /* If this is the first subsig in the lsig, store the offset in the first-list. */
             mdata->lsigsuboff_first[lsig_id][subsig_id] = realoff;
         }
 
-        if (mdata->lsigsuboff_last[lsig_id][subsig_id] != CLI_OFF_NONE &&
+        if (mdata->lsigsuboff_last[lsig_id][subsig_id] != CLI_OFF_NONE_WIDE &&
             /* If this isn't the first subsig match for this logical sig and the offset
                is earlier in the file than the last subsig match, don't count it. */
             ((!partial && realoff <= mdata->lsigsuboff_last[lsig_id][subsig_id]) ||
@@ -1876,7 +1876,7 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
             struct cli_subsig_matches *ss_matches;
             struct cli_lsig_matches *ls_matches;
 
-            cli_dbgmsg("lsig_sub_matched lsig %u:%u at %u\n", lsig_id, subsig_id, realoff);
+            cli_dbgmsg("lsig_sub_matched lsig %u:%u at " STDu64 "\n", lsig_id, subsig_id, realoff);
 
             ls_matches = mdata->lsig_matches[lsig_id];
             if (ls_matches == NULL) { /* allocate cli_lsig_matches */
@@ -1896,15 +1896,15 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
                     return CL_EMEM;
                 }
                 ss_matches->next = 0;
-                ss_matches->last = sizeof(ss_matches->offsets) / sizeof(uint32_t) - 1;
+                ss_matches->last = sizeof(ss_matches->offsets) / sizeof(*ss_matches->offsets) - 1;
             }
             if (ss_matches->next > ss_matches->last) { /* cli_matches out of space? realloc */
-                ss_matches = ls_matches->matches[subsig_id] = realloc(ss_matches, sizeof(struct cli_subsig_matches) + sizeof(uint32_t) * ss_matches->last * 2);
+                ss_matches = ls_matches->matches[subsig_id] = realloc(ss_matches, sizeof(struct cli_subsig_matches) + sizeof(*ss_matches->offsets) * ss_matches->last * 2);
                 if (ss_matches == NULL) {
                     cli_errmsg("lsig_sub_matched: realloc failed for cli_subsig_matches struct\n");
                     return CL_EMEM;
                 }
-                ss_matches->last = sizeof(ss_matches->offsets) / sizeof(uint32_t) + ss_matches->last * 2 - 1;
+                ss_matches->last = sizeof(ss_matches->offsets) / sizeof(*ss_matches->offsets) + ss_matches->last * 2 - 1;
             }
 
             ss_matches->offsets[ss_matches->next] = realoff; /* finally, store the offset */
@@ -1922,7 +1922,8 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
          * This check is only done after the 1st match.
          */
         const struct cli_ac_patt *macropt;
-        uint32_t id, last_macro_match, smin, smax, macro_group_id, last_macroprev_match;
+        uint32_t id, smin, smax, macro_group_id;
+        uint64_t last_macro_match, last_macroprev_match;
 
         /*
          * Look up the subsig for the upcoming macro to get anchor-min/max, and macro group id.
@@ -1942,16 +1943,17 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
         /* start of previous lsig subsig match */
         last_macroprev_match = mdata->lsigsuboff_last[lsig_id][subsig_id];
 
-        if (last_macro_match == CLI_OFF_NONE ||
-            last_macroprev_match + smin > last_macro_match ||
-            last_macroprev_match + smax < last_macro_match) {
+        if (last_macro_match == CLI_OFF_NONE_WIDE ||
+            last_macro_match < last_macroprev_match ||
+            last_macro_match - last_macroprev_match < smin ||
+            last_macro_match - last_macroprev_match > smax) {
             cli_dbgmsg("Canceled false lsig macro match\n");
             /* Previous match was false - cancel it */
             mdata->lsigcnt[lsig_id][subsig_id]--;
             mdata->lsigsuboff_last[lsig_id][subsig_id] = realoff;
         } else {
             /* mark the macro sig itself matched */
-            cli_dbgmsg("Checking macro match: %u + (%u - %u) == %u\n",
+            cli_dbgmsg("Checking macro match: " STDu64 " + (%u - %u) == " STDu64 "\n",
                        last_macroprev_match, smin, smax, last_macro_match);
 
             mdata->lsigcnt[lsig_id][subsig_id + 1]++;
@@ -1971,7 +1973,7 @@ cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, u
     /* Loop through all subsigs, and if they are tied to macros check that the
      * macro matched at a correct distance */
     for (i = 0; i < tdb->subsigs; i++) {
-        rc = lsig_sub_matched(root, data, lsig_id, i, CLI_OFF_NONE, 0);
+        rc = lsig_sub_matched(root, data, lsig_id, i, CLI_OFF_NONE_WIDE, 0);
         if (rc != CL_SUCCESS)
             return rc;
     }
@@ -1986,7 +1988,7 @@ cl_error_t cli_ac_scanbuff(
     struct cli_ac_result **res,
     const struct cli_matcher *root,
     struct cli_ac_data *mdata,
-    uint32_t offset,
+    uint64_t offset,
     cli_file_t ftype,
     struct cli_matched_type **ftoffset,
     unsigned int mode,
@@ -1995,10 +1997,11 @@ cl_error_t cli_ac_scanbuff(
     struct cli_ac_node *current;
     struct cli_ac_list *pattN, *ptN;
     struct cli_ac_patt *patt, *pt;
-    uint32_t i, bp, exptoff[2], realoff, matchstart, matchend;
+    uint32_t i, bp, matchstart, matchend;
+    uint64_t exptoff[2], realoff;
     uint16_t j;
     uint8_t found, viruses_found = 0;
-    uint32_t **offmatrix, swp;
+    uint64_t **offmatrix, swp;
     cli_file_t type = CL_TYPE_ANY;
     struct cli_ac_result *newres;
     cl_error_t rc;
@@ -2006,6 +2009,9 @@ cl_error_t cli_ac_scanbuff(
 
     if (!root->ac_root)
         return CL_CLEAN;
+
+    if (offset > (uint64_t)INT64_MAX - length)
+        return CL_EARG;
 
     if (!mdata && (root->ac_partsigs || root->ac_lsigs || root->ac_reloff_num)) {
         cli_errmsg("cli_ac_scanbuff: mdata == NULL\n");
@@ -2041,7 +2047,7 @@ cl_error_t cli_ac_scanbuff(
                             continue;
                         }
                     } else {
-                        if (mdata->offset[patt->offset_min] == CLI_OFF_NONE || mdata->offset[patt->offset_max] < exptoff[0] || mdata->offset[patt->offset_min] > exptoff[1]) {
+                        if (mdata->offset[patt->offset_min] == CLI_OFF_NONE_WIDE || mdata->offset[patt->offset_max] < exptoff[0] || mdata->offset[patt->offset_min] > exptoff[1]) {
                             pattN = pattN->next;
                             continue;
                         }
@@ -2062,11 +2068,11 @@ cl_error_t cli_ac_scanbuff(
 
                         realoff = offset + matchstart;
                         if (pt->offdata[0] == CLI_OFF_VERSION) {
-                            if (false == cli_hashset_contains_maybe_noalloc(mdata->vinfo, realoff)) {
+                            if (realoff > UINT32_MAX || !cli_hashset_contains_maybe_noalloc(mdata->vinfo, (uint32_t)realoff)) {
                                 ptN = ptN->next_same;
                                 continue;
                             }
-                            cli_dbgmsg("cli_ac_scanbuff: VI match for offset %x\n", realoff);
+                            cli_dbgmsg("cli_ac_scanbuff: VI match for offset %x\n", (uint32_t)realoff);
                         } else if (pt->offdata[0] == CLI_OFF_MACRO) {
                             mdata->macro_lastmatch[patt->offdata[1]] = realoff;
                             ptN                                      = ptN->next_same;
@@ -2082,7 +2088,7 @@ cl_error_t cli_ac_scanbuff(
                                     continue;
                                 }
                             } else {
-                                if (mdata->offset[pt->offset_min] == CLI_OFF_NONE || mdata->offset[pt->offset_max] < realoff || mdata->offset[pt->offset_min] > realoff) {
+                                if (mdata->offset[pt->offset_min] == CLI_OFF_NONE_WIDE || mdata->offset[pt->offset_max] < realoff || mdata->offset[pt->offset_min] > realoff) {
                                     ptN = ptN->next_same;
                                     continue;
                                 }
@@ -2102,20 +2108,20 @@ cl_error_t cli_ac_scanbuff(
 
                             /* sparsely populated matrix, so allocate and initialize if NULL */
                             if (!mdata->offmatrix[pt->sigid - 1]) {
-                                mdata->offmatrix[pt->sigid - 1] = malloc(pt->parts * sizeof(int32_t *));
+                                mdata->offmatrix[pt->sigid - 1] = malloc(pt->parts * sizeof(*offmatrix));
                                 if (!mdata->offmatrix[pt->sigid - 1]) {
                                     cli_errmsg("cli_ac_scanbuff: Can't allocate memory for mdata->offmatrix[%u]\n", pt->sigid - 1);
                                     return CL_EMEM;
                                 }
 
-                                mdata->offmatrix[pt->sigid - 1][0] = malloc(pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(uint32_t));
+                                mdata->offmatrix[pt->sigid - 1][0] = malloc(pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(**offmatrix));
                                 if (!mdata->offmatrix[pt->sigid - 1][0]) {
                                     cli_errmsg("cli_ac_scanbuff: Can't allocate memory for mdata->offmatrix[%u][0]\n", pt->sigid - 1);
                                     free(mdata->offmatrix[pt->sigid - 1]);
                                     mdata->offmatrix[pt->sigid - 1] = NULL;
                                     return CL_EMEM;
                                 }
-                                memset(mdata->offmatrix[pt->sigid - 1][0], (uint32_t)-1, pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(uint32_t));
+                                memset(mdata->offmatrix[pt->sigid - 1][0], -1, pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(**offmatrix));
                                 mdata->offmatrix[pt->sigid - 1][0][0] = 0;
                                 for (j = 1; j < pt->parts; j++) {
                                     mdata->offmatrix[pt->sigid - 1][j]    = mdata->offmatrix[pt->sigid - 1][0] + j * (CLI_DEFAULT_AC_TRACKLEN + 2);
@@ -2126,7 +2132,7 @@ cl_error_t cli_ac_scanbuff(
 
                             found = 0;
                             if (pt->partno != 1) {
-                                for (j = 1; (j <= CLI_DEFAULT_AC_TRACKLEN + 1) && (offmatrix[pt->partno - 2][j] != (uint32_t)-1); j++) {
+                                for (j = 1; (j <= CLI_DEFAULT_AC_TRACKLEN + 1) && (offmatrix[pt->partno - 2][j] != UINT64_MAX); j++) {
                                     found = j;
                                     if (realoff < offmatrix[pt->partno - 2][j])
                                         found = 0;
@@ -2227,7 +2233,7 @@ cl_error_t cli_ac_scanbuff(
                                                  * it may happen it is not
                                                  * Until we're certain and can fix this, we add all offsets in the list.
                                                  */
-                                                for (j = 1; j <= CLI_DEFAULT_AC_TRACKLEN + 1 && offmatrix[0][j] != (uint32_t)-1; j++) {
+                                                for (j = 1; j <= CLI_DEFAULT_AC_TRACKLEN + 1 && offmatrix[0][j] != UINT64_MAX; j++) {
                                                     ret = ac_addtype(ftoffset, type, offmatrix[pt->parts - 1][j], ctx);
                                                     if (CL_SUCCESS != ret) {
                                                         return ret;
@@ -2236,7 +2242,7 @@ cl_error_t cli_ac_scanbuff(
                                             }
                                         }
 
-                                        memset(offmatrix[0], (uint32_t)-1, pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(uint32_t));
+                                        memset(offmatrix[0], -1, pt->parts * (CLI_DEFAULT_AC_TRACKLEN + 2) * sizeof(**offmatrix));
                                         for (j = 0; j < pt->parts; j++)
                                             offmatrix[j][0] = 0;
                                     }
@@ -2291,7 +2297,7 @@ cl_error_t cli_ac_scanbuff(
                                 if ((pt->type > type || pt->type >= CL_TYPE_SFX || pt->type == CL_TYPE_MSEXE) &&
                                     (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype)) {
 
-                                    cli_dbgmsg("Matched signature for file type %s at %u\n", pt->virname, realoff);
+                                    cli_dbgmsg("Matched signature for file type %s at " STDu64 "\n", pt->virname, realoff);
                                     type = pt->type;
 
                                     if (ftoffset != NULL) {

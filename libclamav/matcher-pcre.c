@@ -425,13 +425,15 @@ cl_error_t cli_pcre_build(struct cli_matcher *root, long long unsigned match_lim
 }
 
 /* TODO - handle VI and Macro offset types */
+#define PCRE_OFFSET_ANY (UINT64_MAX - 1)
+
 cl_error_t cli_pcre_recaloff(struct cli_matcher *root, struct cli_pcre_off *data, struct cli_target_info *info, cli_ctx *ctx)
 {
     /* TANGENT: maintain relative offset data in cli_ac_data? */
     cl_error_t ret;
     unsigned int i;
     struct cli_pcre_meta *pm;
-    uint32_t endoff;
+    uint64_t endoff;
 
     if (!data) {
         return CL_ENULLARG;
@@ -444,12 +446,12 @@ cl_error_t cli_pcre_recaloff(struct cli_matcher *root, struct cli_pcre_off *data
     }
 
     /* allocate data structures */
-    data->shift = (uint32_t *)calloc(root->pcre_metas, sizeof(uint32_t));
+    data->shift = calloc(root->pcre_metas, sizeof(*data->offset));
     if (!data->shift) {
         cli_errmsg("cli_pcre_initoff: cannot allocate memory for data->shift\n");
         return CL_EMEM;
     }
-    data->offset = (uint32_t *)calloc(root->pcre_metas, sizeof(uint32_t));
+    data->offset = calloc(root->pcre_metas, sizeof(*data->offset));
     if (!data->offset) {
         cli_errmsg("cli_pcre_initoff: cannot allocate memory for data->offset\n");
         free(data->shift);
@@ -465,22 +467,22 @@ cl_error_t cli_pcre_recaloff(struct cli_matcher *root, struct cli_pcre_off *data
 
         /* skip broken pcres, not getting executed anyways */
         if (pm->flags & CLI_PCRE_DISABLED) {
-            data->offset[i] = CLI_OFF_NONE;
+            data->offset[i] = CLI_OFF_NONE_WIDE;
             data->shift[i]  = 0;
             continue;
         }
 
         if (pm->offdata[0] == CLI_OFF_ANY) {
-            data->offset[i] = CLI_OFF_ANY;
+            data->offset[i] = PCRE_OFFSET_ANY;
             data->shift[i]  = 0;
         } else if (pm->offdata[0] == CLI_OFF_NONE) {
-            data->offset[i] = CLI_OFF_NONE;
+            data->offset[i] = CLI_OFF_NONE_WIDE;
             data->shift[i]  = 0;
         } else if (pm->offdata[0] == CLI_OFF_ABSOLUTE) {
             data->offset[i] = pm->offdata[1];
             data->shift[i]  = pm->offdata[2];
         } else {
-            ret = cli_caloff(NULL, info, root->type, pm->offdata, &data->offset[i], &endoff);
+            ret = cli_caloff_wide(pm->offdata, info, root->type, &data->offset[i], &endoff);
             if (ret != CL_SUCCESS) {
                 cli_errmsg("cli_pcre_recaloff: cannot recalculate relative offset for signature\n");
                 free(data->shift);
@@ -489,15 +491,15 @@ cl_error_t cli_pcre_recaloff(struct cli_matcher *root, struct cli_pcre_off *data
             }
             /* CLI_OFF_NONE gets passed down, CLI_OFF_ANY gets reinterpreted */
             /* TODO - CLI_OFF_VERSION is interpreted as CLI_OFF_ANY(?) */
-            if (data->offset[i] == CLI_OFF_ANY) {
-                data->offset[i] = CLI_OFF_ANY;
+            if (pm->offdata[0] == CLI_OFF_VERSION && data->offset[i] == CLI_OFF_ANY) {
+                data->offset[i] = PCRE_OFFSET_ANY;
                 data->shift[i]  = 0;
             } else {
                 data->shift[i] = endoff - (data->offset[i]);
             }
         }
 
-        pm_dbgmsg("%u: %u %u->%u(+%u)\n", i, pm->offdata[0], data->offset[i],
+        pm_dbgmsg("%u: %u " STDu64 "->" STDu64 "(+" STDu64 ")\n", i, pm->offdata[0], data->offset[i],
                   data->offset[i] + data->shift[i], data->shift[i]);
     }
 
@@ -514,16 +516,17 @@ void cli_pcre_freeoff(struct cli_pcre_off *data)
     }
 }
 
-int cli_pcre_qoff(struct cli_pcre_meta *pm, uint32_t length, uint32_t *adjbuffer, uint32_t *adjshift)
+static cl_error_t cli_pcre_qoff(struct cli_pcre_meta *pm, size_t length, uint64_t *adjbuffer, uint64_t *adjshift)
 {
     if (!pm)
         return CL_ENULLARG;
 
     /* default to scanning whole buffer but try to use existing offdata */
-    if (pm->offdata[0] == CLI_OFF_NONE) {
+    if (pm->offdata[0] == CLI_OFF_NONE ||
+        (pm->offdata[0] == CLI_OFF_EOF_MINUS && pm->offdata[1] > length)) {
         return CL_BREAK;
     } else if (pm->offdata[0] == CLI_OFF_ANY) {
-        *adjbuffer = CLI_OFF_ANY;
+        *adjbuffer = PCRE_OFFSET_ANY;
         *adjshift  = 0;
     } else if (pm->offdata[0] == CLI_OFF_ABSOLUTE) {
         *adjbuffer = pm->offdata[1];
@@ -541,7 +544,7 @@ int cli_pcre_qoff(struct cli_pcre_meta *pm, uint32_t length, uint32_t *adjbuffer
     return CL_SUCCESS;
 }
 
-cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const char **virname, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, const struct cli_pcre_off *data, cli_ctx *ctx)
+cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, size_t length, const char **virname, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, const struct cli_pcre_off *data, cli_ctx *ctx)
 {
     cl_error_t ret = CL_SUCCESS;
 
@@ -549,13 +552,14 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
     struct cli_pcre_data *pd;
     struct cli_pcre_results p_res;
     struct cli_ac_result *newres;
-    uint32_t adjbuffer, adjshift, adjlength;
+    uint64_t adjbuffer, adjshift;
+    size_t adjlength;
     unsigned int i, evalcnt = 0;
     uint64_t evalids = 0;
     uint32_t global, encompass, rolling;
     int rc          = 0;
     int options     = 0;
-    uint32_t offset = 0;
+    size_t offset   = 0;
 
     if ((root->pcre_metas == 0) || (!root->pcre_metatable) || (ctx && ctx->dconf && !(ctx->dconf->pcre & PCRE_CONF_SUPPORT)))
         return CL_SUCCESS;
@@ -574,7 +578,7 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
         }
 
         /* skip checking and running CLI_OFF_NONE pcres */
-        if (data && data->offset[i] == CLI_OFF_NONE) {
+        if (data && data->offset[i] == CLI_OFF_NONE_WIDE) {
             pm_dbgmsg("cli_pcre_scanbuf: skipping CLI_OFF_NONE regex /%s/\n", pd->expression);
             continue;
         }
@@ -610,19 +614,19 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
         }
 
         /* check for need to anchoring */
-        if (!rolling && !adjshift && (adjbuffer != CLI_OFF_ANY))
+        if (!rolling && !adjshift && (adjbuffer != PCRE_OFFSET_ANY))
             options |= PCRE2_ANCHORED;
         else
             options = 0;
 
-        if (adjbuffer == CLI_OFF_ANY)
+        if (adjbuffer == PCRE_OFFSET_ANY)
             adjbuffer = 0;
 
         /* check the offset bounds */
         if (adjbuffer < length) {
             /* handle encompass flag */
             if (encompass && adjshift != 0 && adjshift != CLI_OFF_NONE) {
-                if (adjbuffer + adjshift > length)
+                if (adjshift > length - adjbuffer)
                     adjlength = length - adjbuffer;
                 else
                     adjlength = adjshift;
@@ -633,11 +637,11 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
             }
         } else {
             /* starting offset is outside bounds of file, skip pcre execution silently */
-            pm_dbgmsg("cli_pcre_scanbuf: starting offset is outside bounds of file %u >= %u\n", adjbuffer, length);
+            pm_dbgmsg("cli_pcre_scanbuf: starting offset is outside bounds of file " STDu64 " >= %zu\n", adjbuffer, length);
             continue;
         }
 
-        pm_dbgmsg("cli_pcre_scanbuf: passed buffer adjusted to %u +%u(%u)[%u]%s\n", adjbuffer, adjlength, adjbuffer + adjlength, adjshift, encompass ? " (encompass)" : "");
+        pm_dbgmsg("cli_pcre_scanbuf: passed buffer adjusted to " STDu64 " +%zu[" STDu64 "]%s\n", adjbuffer, adjlength, adjshift, encompass ? " (encompass)" : "");
 
         /* if the global flag is set, loop through the scanning */
         do {
@@ -661,13 +665,13 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
 
             /* matched, rc shouldn't be >0 unless a full match occurs */
             if (rc > 0) {
-                cli_dbgmsg("cli_pcre_scanbuf: located regex match @ %d\n", adjbuffer + p_res.match[0]);
+                cli_dbgmsg("cli_pcre_scanbuf: located regex match @ " STDu64 "\n", adjbuffer + p_res.match[0]);
 
                 /* check if we've gone over offset+shift */
                 if (!encompass && adjshift) {
                     if (p_res.match[0] > adjshift) {
                         /* ignore matched offset (outside of maxshift) */
-                        cli_dbgmsg("cli_pcre_scanbuf: match found outside of maxshift @%u\n", adjbuffer + p_res.match[0]);
+                        cli_dbgmsg("cli_pcre_scanbuf: match found outside of maxshift @" STDu64 "\n", adjbuffer + p_res.match[0]);
                         break;
                     }
                 }
@@ -678,7 +682,7 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
                 /* for logical signature evaluation */
 
                 if (pm->lsigid[0]) {
-                    pm_dbgmsg("cli_pcre_scanbuf: assigning lsigcnt[%d][%d], located @ %d\n",
+                    pm_dbgmsg("cli_pcre_scanbuf: assigning lsigcnt[%d][%d], located @ " STDu64 "\n",
                               pm->lsigid[1], pm->lsigid[2], adjbuffer + p_res.match[0]);
 
                     ret = lsig_sub_matched(root, mdata, pm->lsigid[1], pm->lsigid[2], adjbuffer + p_res.match[0], 0);

@@ -139,7 +139,7 @@ int yr_execute_code(
   uint32_t rule_matches = 0;
   struct cli_lsig_matches * ls_matches;
   struct cli_subsig_matches * ss_matches;
-  uint32_t * offs;
+  const uint64_t * offs;
 #endif
 
   YR_RULE* rule;
@@ -604,7 +604,7 @@ int yr_execute_code(
 #if REAL_YARA
         push(string->matches[tidx].tail != NULL ? 1 : 0);
 #else
-        push(acdata->lsigsuboff_first[aclsig->id][string->subsig_id] != CLI_OFF_NONE ? 1 : 0);
+        push(acdata->lsigsuboff_first[aclsig->id][string->subsig_id] != CLI_OFF_NONE_WIDE ? 1 : 0);
 #endif
         break;
 
@@ -793,7 +793,7 @@ int yr_execute_code(
         {
           string = UINT64_TO_PTR(YR_STRING*, r1);
           lsig_id = string->subsig_id;
-          if (acdata->lsigsuboff_first[aclsig->id][lsig_id] != CLI_OFF_NONE)
+          if (acdata->lsigsuboff_first[aclsig->id][lsig_id] != CLI_OFF_NONE_WIDE)
             found++;
           count++;
           pop(r1);

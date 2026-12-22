@@ -49,7 +49,7 @@ struct cli_pcre_data {
 
 struct cli_pcre_results {
     cl_error_t err;
-    uint32_t match[2]; /* populated by cli_pcre_match to be start (0) and end (1) offset of match */
+    size_t match[2]; /* populated by cli_pcre_match to be start (0) and end (1) offset of match */
 
     pcre2_match_data *match_data;
 };

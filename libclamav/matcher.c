@@ -99,7 +99,7 @@ static inline int perf_log_tries(int8_t acmode, int8_t bm_called, int32_t length
 static inline cl_error_t matcher_run(const struct cli_matcher *root,
                                      const unsigned char *buffer, uint32_t length,
                                      const char **virname, struct cli_ac_data *mdata,
-                                     uint32_t offset,
+                                     size_t offset,
                                      const struct cli_target_info *tinfo,
                                      cli_file_t ftype,
                                      struct cli_matched_type **ftoffset,
@@ -114,7 +114,8 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     cl_error_t ret, saved_ret = CL_CLEAN;
     int32_t pos = 0;
     struct filter_match_info info;
-    uint32_t orig_length, orig_offset;
+    uint32_t orig_length;
+    size_t orig_offset;
     const unsigned char *orig_buffer;
 
     if (root->filter) {
@@ -220,7 +221,7 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
                     return CL_EMAXSIZE;
                 }
 
-                cli_dbgmsg("matcher_run: performing regex matching on full map: %u+%u(%u) >= %zu\n", offset, length, offset + length, map->len);
+                cli_dbgmsg("matcher_run: performing regex matching on full map: %zu+%u(%zu) >= %zu\n", offset, length, offset + length, map->len);
 
                 buffer = fmap_need_off_once(map, 0, map->len);
                 if (!buffer)
@@ -239,7 +240,7 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
                 return CL_EMAXSIZE;
             }
 
-            cli_dbgmsg("matcher_run: performing regex matching on buffer with no map: %u+%u(%u)\n", offset, length, offset + length);
+            cli_dbgmsg("matcher_run: performing regex matching on buffer with no map: %zu+%u(%zu)\n", offset, length, offset + length);
             /* scan the specified buffer */
             ret = cli_pcre_scanbuf(buffer, length, virname, acres, root, mdata, poffdata, ctx);
         }
@@ -345,6 +346,35 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t 
  * offdata[2]: max shift
  * offdata[3]: section number
  */
+/* Signature operands are still parsed by cli_caloff. Resolve EOF-relative
+ * positions separately to preserve a 64-bit file length. */
+cl_error_t cli_caloff_wide(uint32_t *offdata, const struct cli_target_info *info,
+                           cli_target_t target, uint64_t *minimum, uint64_t *maximum)
+{
+    cl_error_t ret;
+    uint32_t legacy_min, legacy_max;
+
+    *minimum = CLI_OFF_NONE_WIDE;
+    if (maximum)
+        *maximum = CLI_OFF_NONE_WIDE;
+    if (offdata[0] == CLI_OFF_EOF_MINUS) {
+        if (info->status != -1 && info->fsize >= 0 && (uint64_t)info->fsize >= offdata[1]) {
+            *minimum = (uint64_t)info->fsize - offdata[1];
+            if (maximum)
+                *maximum = *minimum + offdata[2];
+        }
+        return CL_SUCCESS;
+    }
+
+    ret = cli_caloff(NULL, info, target, offdata, &legacy_min, maximum ? &legacy_max : NULL);
+    if (ret == CL_SUCCESS && legacy_min != CLI_OFF_NONE) {
+        *minimum = legacy_min;
+        if (maximum)
+            *maximum = legacy_max;
+    }
+    return ret;
+}
+
 cl_error_t cli_caloff(const char *offstr, const struct cli_target_info *info, cli_target_t target, uint32_t *offdata, uint32_t *offset_min, uint32_t *offset_max)
 {
     char offcpy[65] = {0};
@@ -973,7 +1003,22 @@ static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
         }
     } else {
         // Logical sig depends on bytecode match. Check for the bytecode match.
-        status = cli_bytecode_runlsig(ctx, target_info, &ctx->engine->bcs, ac_lsig->bc_idx, acdata->lsigcnt[lsid], acdata->lsigsuboff_first[lsid], ctx->fmap);
+        uint32_t bytecode_offsets[64];
+        unsigned int i;
+
+        for (i = 0; i < sizeof(bytecode_offsets) / sizeof(bytecode_offsets[0]); i++) {
+            uint64_t offset = acdata->lsigsuboff_first[lsid][i];
+            if (offset == CLI_OFF_NONE_WIDE) {
+                bytecode_offsets[i] = CLI_OFF_NONE;
+            } else if (offset >= CLI_OFF_NONE) {
+                cli_errmsg("Logical signature offset is outside the bytecode ABI range\n");
+                status = CL_EFORMAT;
+                goto done;
+            } else {
+                bytecode_offsets[i] = (uint32_t)offset;
+            }
+        }
+        status = cli_bytecode_runlsig(ctx, target_info, &ctx->engine->bcs, ac_lsig->bc_idx, acdata->lsigcnt[lsid], bytecode_offsets, ctx->fmap);
         if (CL_SUCCESS != status) {
             goto done;
         }
@@ -1066,7 +1111,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
     unsigned char digest[CLI_HASH_AVAIL_TYPES][CLI_HASHLEN_MAX];
 
     unsigned int i = 0, j = 0;
-    uint32_t maxpatlen, bytes, offset = 0;
+    uint32_t maxpatlen, bytes;
+    size_t offset = 0;
 
     struct cli_ac_data generic_ac_data;
     bool gdata_initialized = false;

@@ -67,6 +67,50 @@ octal(const char *str)
     return ret;
 }
 
+/* TAR sizes are ASCII octal or GNU base-256. The latter can encode
+ * values larger than both the octal field and the host's size_t. */
+static bool parse_tar_size(const unsigned char *field, size_t *size)
+{
+    size_t value = 0, i = 0;
+    unsigned int base;
+
+    if (field[0] & 0x80) {
+        /* Reject negative values. */
+        if (field[0] & 0x40)
+            return false;
+        value = field[i++] & 0x3f;
+        base  = 256;
+    } else {
+        while (i < TARSIZELEN && field[i] == ' ')
+            i++;
+        if (i == TARSIZELEN || field[i] < '0' || field[i] > '7')
+            return false;
+        base = 8;
+    }
+
+    for (; i < TARSIZELEN; i++) {
+        unsigned int digit = field[i];
+        if (base == 8) {
+            if (digit == '\0' || digit == ' ') {
+                for (; i < TARSIZELEN; i++) {
+                    if (field[i] != '\0' && field[i] != ' ')
+                        return false;
+                }
+                break;
+            }
+            if (digit < '0' || digit > '7')
+                return false;
+            digit -= '0';
+        }
+        if (value > (SIZE_MAX - digit) / base)
+            return false;
+        value = value * base + digit;
+    }
+
+    *size = value;
+    return true;
+}
+
 /**
  * Retrieve checksum values from a tar header block.
  * @param header Header data block, padded with zeroes to reach BLOCKSIZE
@@ -127,7 +171,6 @@ cl_error_t cli_untar(const char *dir, unsigned int posix, cli_ctx *ctx)
 {
     cl_error_t ret;
     size_t size         = 0;
-    int size_int        = 0;
     int fout            = -1;
     int in_block        = 0;
     int last_header_bad = 0;
@@ -167,7 +210,7 @@ cl_error_t cli_untar(const char *dir, unsigned int posix, cli_ctx *ctx)
             char type;
             int directory, skipEntry = 0;
             int checksum = -1;
-            char magic[7], osize[TARSIZELEN + 1];
+            char magic[7];
             currsize = 0;
 
             if (fout >= 0) {
@@ -263,40 +306,36 @@ cl_error_t cli_untar(const char *dir, unsigned int posix, cli_ctx *ctx)
                 continue;
             }
 
-            strncpy(osize, block + TARSIZEOFFSET, TARSIZELEN);
-            osize[TARSIZELEN] = '\0';
-            size_int          = octal(osize);
-            if (size_int < 0) {
+            if (!parse_tar_size((const unsigned char *)block + TARSIZEOFFSET, &size)) {
                 cli_dbgmsg("cli_untar: Invalid size in tar header\n");
-                skipEntry++;
-            } else {
-                size = (size_t)size_int;
-                cli_dbgmsg("cli_untar: size = %zu\n", size);
-                ret = cli_checklimits("cli_untar", ctx, size, 0, 0);
-                switch (ret) {
-                    case CL_EMAXFILES: // Scan no more files
-                        skipEntry++;
-                        limitnear = 0;
-                        break;
-                    case CL_EMAXSIZE: // Either single file limit or total byte limit would be exceeded
-                        cli_dbgmsg("cli_untar: would exceed limit, will try up to max");
-                        limitnear = 1;
-                        break;
-                    default: // Ok based on reported content size
-                        limitnear = 0;
-                        break;
-                }
+                return CL_EFORMAT;
+            }
+            cli_dbgmsg("cli_untar: size = %zu\n", size);
+            ret = cli_checklimits("cli_untar", ctx, size, 0, 0);
+            switch (ret) {
+                case CL_EMAXFILES: // Scan no more files
+                    skipEntry++;
+                    limitnear = 0;
+                    break;
+                case CL_EMAXSIZE: // Either single file limit or total byte limit would be exceeded
+                    cli_dbgmsg("cli_untar: would exceed limit, will try up to max");
+                    limitnear = 1;
+                    break;
+                default: // Ok based on reported content size
+                    limitnear = 0;
+                    break;
             }
 
             if (skipEntry) {
-                const int nskip = (size % BLOCKSIZE || !size) ? size + BLOCKSIZE - (size % BLOCKSIZE) : size;
+                const size_t remainder = size % BLOCKSIZE;
+                const size_t padding   = remainder ? BLOCKSIZE - remainder : 0;
 
-                if (nskip < 0) {
-                    cli_dbgmsg("cli_untar: got negative skip size, giving up\n");
-                    return CL_CLEAN;
+                if (size > ctx->fmap->len - pos || padding > ctx->fmap->len - pos - size) {
+                    cli_dbgmsg("cli_untar: skipped entry extends beyond archive\n");
+                    return CL_EFORMAT;
                 }
                 cli_dbgmsg("cli_untar: skipping entry\n");
-                pos += nskip;
+                pos += size + padding;
                 continue;
             }
 

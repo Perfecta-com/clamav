@@ -25,6 +25,10 @@
 #include <check.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(HAVE_SYS_MMAN_H) && !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 // libclamav
 #include "clamav.h"
@@ -224,6 +228,76 @@ START_TEST(test_ac_logical_pattern_does_not_keep_borrowed_virname)
     ck_assert_ptr_null(root->ac_pattable[0]->virname);
 }
 END_TEST
+
+START_TEST(test_ac_multipart_offsets_beyond_32_bits)
+{
+    static const unsigned char first[] = "abcd";
+    static const unsigned char last[]  = "efgh";
+    static const unsigned char absolute[] = "ijkl";
+    const uint64_t position = _i == 0 ? UINT64_C(4294967292) : UINT64_C(49999999990);
+    struct cli_matcher *root = ctx.engine->root[0];
+    struct cli_ac_data data;
+    struct cli_ac_result *result = NULL;
+
+    root->ac_only = 1;
+    ck_assert_int_eq(cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.MultipartOffset", "61626364{2-3}65666768", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.AbsoluteOffset", "696a6b6c", 0, 0, 0, "0", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_ac_buildtrie(root), CL_SUCCESS);
+    ck_assert_int_eq(cli_ac_initdata(&data, root->ac_partsigs, 0, 0, CLI_DEFAULT_AC_TRACKLEN), CL_SUCCESS);
+
+    ck_assert_int_eq(cli_ac_scanbuff(absolute, sizeof(absolute) - 1, &virname, NULL, NULL, root, &data, UINT64_C(4294967296), 0, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
+    ck_assert_int_eq(cli_ac_scanbuff(first, sizeof(first) - 1, &virname, NULL, NULL, root, &data, position, 0, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
+    ck_assert_int_eq(cli_ac_scanbuff(last, sizeof(last) - 1, &virname, NULL, NULL, root, &data, position + 8, 0, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
+    ck_assert_int_eq(cli_ac_scanbuff(last, sizeof(last) - 1, NULL, NULL, &result, root, &data, position + 6, 0, NULL, AC_SCAN_VIR, NULL), CL_CLEAN);
+    ck_assert_ptr_nonnull(result);
+    ck_assert_uint_eq((uint64_t)result->offset, position);
+    free(result);
+    cli_ac_freedata(&data);
+}
+END_TEST
+
+#if defined(HAVE_SYS_MMAN_H) && defined(MAP_ANONYMOUS)
+START_TEST(test_pcre_eof_position_beyond_32_bits)
+{
+    static const unsigned char suffix[] = "MatcherTail";
+    const uint64_t file_size = UINT64_C(50000000000);
+    struct cli_matcher *root = ctx.engine->root[0];
+    struct cli_target_info target = {0};
+    struct cli_pcre_off offsets = {0};
+    struct cli_ac_result *result = NULL;
+    unsigned char *buffer;
+    size_t suffix_offset, last_page;
+    long page_size;
+
+    if (file_size > SIZE_MAX)
+        return;
+
+    buffer = mmap(NULL, (size_t)file_size, PROT_READ,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ck_assert_ptr_ne(buffer, MAP_FAILED);
+
+    page_size = sysconf(_SC_PAGESIZE);
+    ck_assert_int_gt(page_size, 0);
+    suffix_offset = (size_t)file_size - (sizeof(suffix) - 1);
+    last_page     = suffix_offset - suffix_offset % (size_t)page_size;
+    ck_assert_int_eq(mprotect(buffer + last_page, (size_t)file_size - last_page, PROT_READ | PROT_WRITE), 0);
+
+    target.fsize = file_size;
+    memcpy(buffer + suffix_offset, suffix, sizeof(suffix) - 1);
+    ck_assert_int_eq(readdb_parse_ldb_subsignature(root, "Test.RegexTail", PCRE_BYPASS "/MatcherTail$/", "EOF-11", NULL, 0, 0, 0, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_build(root, CLI_DEFAULT_PCRE_MATCH_LIMIT, CLI_DEFAULT_PCRE_RECMATCH_LIMIT, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_recaloff(root, &offsets, &target, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_scanbuf(buffer, (size_t)file_size, NULL, &result, root, NULL, &offsets, NULL), CL_SUCCESS);
+    ck_assert_ptr_nonnull(result);
+    ck_assert_uint_eq((uint64_t)result->offset, file_size - (sizeof(suffix) - 1));
+
+    free(result);
+    cli_pcre_freeoff(&offsets);
+    ck_assert_int_eq(munmap(buffer, (size_t)file_size), 0);
+}
+END_TEST
+#endif
 
 START_TEST(test_ac_scanbuff)
 {
@@ -802,11 +876,15 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_fmap_matcher_counts_overlap_once);
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
+    tcase_add_loop_test(tc_matchers, test_ac_multipart_offsets_beyond_32_bits, 0, 2);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff);
     tcase_add_loop_test(tc_matchers, test_bm_eof_position_beyond_32_bits, 0, 2);
     tcase_add_test(tc_matchers, test_pcre_scanbuff);
+#if defined(HAVE_SYS_MMAN_H) && defined(MAP_ANONYMOUS)
+    tcase_add_test(tc_matchers, test_pcre_eof_position_beyond_32_bits);
+#endif
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff_allscan);

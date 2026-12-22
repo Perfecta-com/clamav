@@ -156,35 +156,6 @@ cl_error_t cli_bm_init(struct cli_matcher *root)
     return CL_SUCCESS;
 }
 
-/* Signature operands are still parsed by cli_caloff. Resolve EOF-relative
- * positions here so a 64-bit file length is preserved in the BM matcher. */
-static cl_error_t bm_relative_offsets(struct cli_bm_patt *pattern, const struct cli_target_info *info,
-                                      cli_target_t target, uint64_t *minimum, uint64_t *maximum)
-{
-    cl_error_t ret;
-    uint32_t legacy_min, legacy_max;
-
-    *minimum = UINT64_MAX;
-    if (maximum)
-        *maximum = UINT64_MAX;
-    if (pattern->offdata[0] == CLI_OFF_EOF_MINUS) {
-        if (info->status != -1 && info->fsize >= 0 && (uint64_t)info->fsize >= pattern->offdata[1]) {
-            *minimum = (uint64_t)info->fsize - pattern->offdata[1];
-            if (maximum)
-                *maximum = *minimum + pattern->offdata[2];
-        }
-        return CL_SUCCESS;
-    }
-
-    ret = cli_caloff(NULL, info, target, pattern->offdata, &legacy_min, maximum ? &legacy_max : NULL);
-    if (ret == CL_SUCCESS && legacy_min != CLI_OFF_NONE) {
-        *minimum = legacy_min;
-        if (maximum)
-            *maximum = legacy_max;
-    }
-    return ret;
-}
-
 static int bm_compare_offsets(const void *left, const void *right)
 {
     uint64_t a = *(const uint64_t *)left;
@@ -224,7 +195,7 @@ cl_error_t cli_bm_initoff(const struct cli_matcher *root, struct cli_bm_off *dat
         if (patt->offdata[0] == CLI_OFF_ABSOLUTE) {
             position = patt->offset_min;
         } else {
-            ret = bm_relative_offsets(patt, info, root->type, &position, NULL);
+            ret = cli_caloff_wide(patt->offdata, info, root->type, &position, NULL);
             if (ret != CL_SUCCESS) {
                 cli_errmsg("cli_bm_initoff: Can't calculate relative offset in signature for %s\n", patt->virname);
                 cli_bm_freeoff(data);
@@ -407,7 +378,7 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
                                 p = p->next;
                                 continue;
                             }
-                            ret = bm_relative_offsets(p, info, root->type, &off_min, &off_max);
+                            ret = cli_caloff_wide(p->offdata, info, root->type, &off_min, &off_max);
                             if (ret != CL_SUCCESS) {
                                 cli_errmsg("cli_bm_scanbuff: Can't calculate relative offset in signature for %s\n", p->virname);
                                 return ret;

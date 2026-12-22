@@ -456,7 +456,7 @@ cl_error_t cli_bcomp_scanbuf(const unsigned char *buffer, size_t buffer_length, 
     cl_error_t ret         = CL_SUCCESS;
     cl_error_t bcomp_check = CL_SUCCESS;
     uint32_t lsigid, ref_subsigid;
-    uint32_t offset              = 0;
+    uint64_t offset              = 0;
     struct cli_bcomp_meta *bcomp = NULL;
     struct cli_ac_result *newres = NULL;
 
@@ -510,7 +510,7 @@ cl_error_t cli_bcomp_scanbuf(const unsigned char *buffer, size_t buffer_length, 
         }
 
         /* no offset available, make a best effort */
-        if (offset == CLI_OFF_NONE) {
+        if (offset == CLI_OFF_NONE_WIDE) {
             offset = 0;
         }
 
@@ -542,13 +542,13 @@ cl_error_t cli_bcomp_scanbuf(const unsigned char *buffer, size_t buffer_length, 
  * @param bm the byte comparison meta data struct, contains all the other info needed to do the comparison
  *
  */
-cl_error_t cli_bcomp_compare_check(const unsigned char *f_buffer, size_t buffer_length, int offset, struct cli_bcomp_meta *bm)
+cl_error_t cli_bcomp_compare_check(const unsigned char *f_buffer, size_t buffer_length, uint64_t offset, struct cli_bcomp_meta *bm)
 {
 
     uint32_t byte_len         = 0;
     uint32_t pad_len          = 0;
     uint32_t norm_len         = 0;
-    uint32_t length           = 0;
+    uint64_t position         = 0;
     uint32_t i                = 0;
     cl_error_t ret            = CL_CLEAN;
     uint16_t opt              = 0;
@@ -567,22 +567,25 @@ cl_error_t cli_bcomp_compare_check(const unsigned char *f_buffer, size_t buffer_
     }
 
     byte_len = bm->byte_len;
-    length   = buffer_length;
     opt      = bm->options;
 
-    /* ensure we won't run off the end of the file buffer */
-    if (!(offset + bm->offset + byte_len <= length)) {
-        bcm_dbgmsg("cli_bcomp_compare_check: %u bytes requested at offset %zu would go past file buffer of %u\n", byte_len, (offset + bm->offset), length);
-        goto done;
+    if (bm->offset < 0) {
+        uint64_t distance = (uint64_t)(-(bm->offset + 1)) + 1;
+        if (offset < distance) {
+            goto done;
+        }
+        position = offset - distance;
+    } else {
+        if (offset > UINT64_MAX - (uint64_t)bm->offset) {
+            goto done;
+        }
+        position = offset + (uint64_t)bm->offset;
     }
-    if (!(offset + bm->offset > 0)) {
-        bcm_dbgmsg("cli_bcomp_compare_check: negative offset would underflow buffer\n");
+    if (position == 0 || position > buffer_length || byte_len > buffer_length - position) {
         goto done;
     }
 
-    /* jump to byte compare offset, then store off specified bytes into a null terminated buffer */
-    offset += bm->offset;
-    f_buffer += offset;
+    f_buffer += (size_t)position;
 
     bcm_dbgmsg("cli_bcomp_compare_check: literal extracted bytes before comparison %.*s\n", byte_len, f_buffer);
 
