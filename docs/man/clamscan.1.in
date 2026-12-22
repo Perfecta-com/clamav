@@ -290,7 +290,7 @@ Maximum size file to perform PCRE subsig matching (default: 100 MB).
 Opt in to file-backed scanning up to 50 GiB on 64-bit Linux and macOS. Set file, aggregate scan, PCRE, script-normalization and time limits explicitly. Large binary data, plain ASCII and canonical single-volume stored or deflated ZIP/ZIP64 archives are supported. Other large parser types and unrepresentable legacy bytecode requests return errors. Use a disk-backed temporary directory with space for private snapshots and extracted members. PCRE uses a 128 MiB heap limit per match. Coverage errors cannot produce a clean result. Existing default limits remain unchanged.
 .TP
 \fB\-\-strict-coverage\fR
-Propagate parser, input and matching coverage errors. This does not raise limits. Large-file mode implies this behavior.
+Propagate parser, input and matching coverage errors and bypass the clean-result cache. This does not raise limits. Large-file mode implies this behavior.
 .TP
 \fB\-\-disable\-cache\fR
 Disable caching and cache checks for hash sums of scanned files.

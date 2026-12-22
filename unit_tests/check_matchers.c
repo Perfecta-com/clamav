@@ -348,6 +348,68 @@ START_TEST(test_engine_settings_preserve_certificate_directory)
 }
 END_TEST
 
+static cl_error_t count_pre_scan(int fd, const char *type, void *context)
+{
+    (void)fd;
+    (void)type;
+    (*(unsigned int *)context)++;
+    return CL_SUCCESS;
+}
+
+START_TEST(test_strict_scans_do_not_reuse_permissive_cache)
+{
+    const unsigned char bytes[64] = {0};
+    struct cl_engine *engine = (struct cl_engine *)ctx.engine;
+    struct cli_matcher *root = engine->root[0];
+    struct cl_scan_options options = {0};
+    cl_verdict_t verdict;
+    const char *alert;
+    uint64_t scanned;
+    unsigned int calls = 0, i;
+    cl_fmap_t *map;
+
+    root->ac_only = 1;
+    ck_assert_int_eq(cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.CacheControl", "deadbeef", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_DISABLE_CACHE, 0), CL_SUCCESS);
+    ck_assert_ptr_nonnull(engine->cache);
+    cl_engine_set_clcb_pre_scan(engine, count_pre_scan);
+    options.parse = CL_SCAN_PARSE_ARCHIVE;
+    map = cl_fmap_open_memory(bytes, sizeof(bytes));
+    ck_assert_ptr_nonnull(map);
+
+    for (i = 0; i < 4; i++) {
+        options.general = i == 2 ? CL_SCAN_GENERAL_STRICT_COVERAGE : 0;
+        if (i == 3) {
+#if defined(C_LINUX) || defined(C_DARWIN)
+            if (sizeof(size_t) < 8 || sizeof(off_t) < 8)
+                break;
+            ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 1), CL_SUCCESS);
+#else
+            break;
+#endif
+        }
+        ck_assert_int_eq(cl_scanmap_ex(map, NULL, &verdict, &alert, &scanned, engine, &options,
+                                      &calls, NULL, NULL, NULL, NULL, NULL), CL_SUCCESS);
+        ck_assert_int_eq(verdict, CL_VERDICT_NOTHING_FOUND);
+        if (i == 1) {
+            ck_assert_uint_eq(calls, 1);
+            ck_assert_uint_eq(scanned, 0);
+        } else {
+            ck_assert_uint_eq(calls, i ? i : 1);
+            ck_assert(scanned >= sizeof(bytes));
+        }
+    }
+    options.parse = 0;
+    options.general = CL_SCAN_GENERAL_STRICT_COVERAGE;
+    ck_assert_int_eq(cl_scanmap_ex(map, NULL, &verdict, &alert, &scanned, engine, &options,
+                                  &calls, NULL, NULL, NULL, NULL, NULL), CL_SUCCESS);
+    ck_assert_uint_eq(scanned, sizeof(bytes));
+    cl_fmap_close(map);
+}
+END_TEST
+
 START_TEST(test_signature_offset_operands_reject_overflow)
 {
     const char *invalid[] = {"4294967344", "48,4294967296", "EOF-4294967296",
@@ -1144,6 +1206,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_logical_match_counts_beyond_32_bits);
     tcase_add_test(tc_matchers, test_buffer_matcher_does_not_wrap_absolute_offsets);
     tcase_add_test(tc_matchers, test_signature_offset_operands_reject_overflow);
+    tcase_add_test(tc_matchers, test_strict_scans_do_not_reuse_permissive_cache);
     tcase_add_test(tc_matchers, test_engine_settings_preserve_certificate_directory);
     tcase_add_test(tc_matchers, test_large_file_mode_is_explicit_and_survives_settings_copy);
     tcase_add_loop_test(tc_matchers, test_ac_multipart_offsets_beyond_32_bits, 0, 2);

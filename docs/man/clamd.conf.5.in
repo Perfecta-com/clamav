@@ -680,7 +680,7 @@ Large binary data, plain ASCII and canonical single-volume stored or deflated ZI
 Default: no
 .TP
 \fBStrictCoverage BOOL\fR
-Report parser, input and matching coverage errors instead of clearing them. This does not raise size or time limits. LargeFiles implies this behavior.
+Report parser, input and matching coverage errors instead of clearing them. Strict scans bypass the clean-result cache so that permissive results cannot clear skipped content. This does not raise size or time limits. LargeFiles implies this behavior.
 .br
 Default: no
 .TP

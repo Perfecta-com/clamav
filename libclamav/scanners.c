@@ -4817,9 +4817,12 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
      * The application may have specifically disabled caching. Also, if the application never loaded any signatures,
      * then the cache will be NULL and caching will also be disabled. Retyped
      * layers must bypass the cache because its key does not include the
-     * HandlerType used to scan the layer.
+     * HandlerType used to scan the layer. Strict scans must not reuse a
+     * permissive result that may have skipped an unsupported parser.
      */
     if ((ctx->engine->engine_options & ENGINE_OPTIONS_DISABLE_CACHE) ||
+        (ctx->engine->engine_options & ENGINE_OPTIONS_LARGE_FILES) ||
+        (ctx->options->general & CL_SCAN_GENERAL_STRICT_COVERAGE) ||
         (ctx->engine->cache == NULL) ||
         (ctx->recursion_stack[ctx->recursion_level].attributes & LAYER_ATTRIBUTES_RETYPED)) {
         cache_enabled = false;
@@ -4983,8 +4986,8 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
     }
 
     // If none of the scan options are enabled, then we can skip parsing and just do a raw pattern match.
-    // For this check, we don't care if the CL_SCAN_GENERAL_ALLMATCHES option is enabled, hence the `~`.
-    if (!((ctx->options->general & ~CL_SCAN_GENERAL_ALLMATCHES) || (ctx->options->parse) || (ctx->options->heuristic) || (ctx->options->mail) || (ctx->options->dev))) {
+    // Verdict and coverage flags do not request parsers for a raw pattern scan.
+    if (!((ctx->options->general & ~(CL_SCAN_GENERAL_ALLMATCHES | CL_SCAN_GENERAL_STRICT_COVERAGE)) || (ctx->options->parse) || (ctx->options->heuristic) || (ctx->options->mail) || (ctx->options->dev))) {
         status = cli_scan_fmap(ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL);
         // It doesn't matter what was returned, always go to the end after this. Raw mode! No parsing files!
         goto done;
@@ -5676,7 +5679,7 @@ done:
      * so this may not actually cache if we exceeded limits earlier.
      * It will also check if caching is disabled.
      */
-    if ((CL_SUCCESS == status) &&
+    if (cache_enabled && (CL_SUCCESS == status) &&
         ((CL_VERDICT_TRUSTED == ctx->recursion_stack[ctx->recursion_level].verdict) ||
          (CL_VERDICT_NOTHING_FOUND == ctx->recursion_stack[ctx->recursion_level].verdict))) {
         // Also verify we have no weak indicators before adding to the clean cache.
