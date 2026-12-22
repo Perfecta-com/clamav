@@ -162,6 +162,8 @@ class TC(testcase.TestCase):
             f'{self.valgrind} {self.valgrind_args} {self.clamscan} --no-summary --debug {args}'
         )
         self.assertEqual(result.ec, 0, result)
+        if sys.platform.startswith('linux') or sys.platform == 'darwin':
+            self.check_release_report(result.err + result.out, size)
         # The scan step depends on the longest loaded pattern, including the
         # built-in file type signatures, and releases end on a page boundary.
         maxpatlen = re.search(r'GENERIC: .* maxpatlen (\d+)', result.err + result.out)
@@ -187,6 +189,30 @@ class TC(testcase.TestCase):
                 with path.open('r+b') as stream:
                     stream.seek(offset)
                     stream.write(previous)
+
+    def check_release_report(self, output, size):
+        report = re.search(r'Snapshot page release: attempts=(\d+) successes=(\d+) '
+                           r'failures=(\d+) bytes=(\d+) last_errno=(\d+)', output)
+        self.assertIsNotNone(report)
+        attempts, successes, failures, released, last_errno = map(int, report.groups())
+        self.assertGreater(attempts, 0)
+        self.assertEqual((successes, failures, last_errno), (attempts, 0, 0))
+        calls = re.findall(r'fmap_release_snapshot_pages: offset=(\d+) length=(\d+) '
+                           r'mapped=(\d+) result=0', output)
+        self.assertEqual(len(calls), attempts)
+        self.assertEqual(sum(int(length) for _, length, _ in calls), released)
+        for offset, length, mapped in (map(int, call) for call in calls):
+            self.assertEqual(offset % mmap.PAGESIZE, 0)
+            self.assertGreater(length, 0)
+            self.assertLessEqual(offset + length, mapped)
+            self.assertEqual(mapped, size)
+        # Each release covers only bytes the matcher had already scanned.
+        consumed = re.findall(r'releasing consumed range (\d+)-(\d+), scanned through (\d+)', output)
+        self.assertEqual(len(consumed), attempts)
+        for (start, end, scanned), (offset, length, _) in zip(consumed, calls):
+            self.assertLessEqual(int(end), int(scanned))
+            self.assertGreaterEqual(int(offset), int(start))
+            self.assertLessEqual(int(offset) + int(length), int(end))
 
     def test_normalization_limit_is_not_a_clean_result(self):
         path = Path('plain.txt')

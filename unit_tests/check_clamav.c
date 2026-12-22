@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <string.h>
+#include <errno.h>
 #include <check.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -1082,7 +1083,7 @@ START_TEST(test_cl_scanmap_callback_mem_allscan)
 END_TEST
 #endif
 
-#if defined(C_LINUX) || defined(C_DARWIN)
+#if defined(__linux__) || defined(__APPLE__)
 START_TEST(test_snapshot_release_preserves_data)
 {
     int fd;
@@ -1095,9 +1096,6 @@ START_TEST(test_snapshot_release_preserves_data)
     unsigned int hash_length = 0;
     fmap_t *map, *nested, *memory;
 
-#if !HAVE_MADVISE || !defined(MADV_DONTNEED)
-    ck_abort_msg("fmap_release_snapshot_pages is compiled out: madvise was not detected");
-#endif
     ck_assert_ptr_nonnull(data);
     for (i = 0; i < size; i++)
         data[i] = (unsigned char)(i % 251);
@@ -1147,7 +1145,7 @@ START_TEST(test_snapshot_release_preserves_data)
 END_TEST
 #endif
 
-#if defined(C_LINUX)
+#if defined(__linux__)
 static size_t snapshot_resident_bytes(void)
 {
     unsigned long total, resident;
@@ -1195,6 +1193,223 @@ START_TEST(test_snapshot_release_reduces_residency)
 }
 END_TEST
 #endif
+
+#if defined(__linux__) || defined(__APPLE__)
+#define RELEASE_TEST_SIZE (20 * 1024 * 1024)
+#define RELEASE_TEST_MARKER "PCRE-ONLY-271828"
+
+static int failing_release_calls;
+
+static int failing_release_advice(void *address, size_t length, int advice)
+{
+    UNUSEDPARAM(address);
+    UNUSEDPARAM(length);
+    UNUSEDPARAM(advice);
+    failing_release_calls++;
+    errno = EPERM;
+    return -1;
+}
+
+/* Varied content, with a logical signature trigger and a string that only its
+ * PCRE subsignature matches, both in the first part to be released. */
+static unsigned char *release_test_data(void)
+{
+    unsigned char *data = malloc(RELEASE_TEST_SIZE);
+    uint32_t state      = 2463534242u;
+    size_t i;
+
+    ck_assert_ptr_nonnull(data);
+    for (i = 0; i < RELEASE_TEST_SIZE; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        data[i] = (unsigned char)state;
+    }
+    memcpy(data + 4096, "release-trigger", 15);
+    memcpy(data + 1024 * 1024, RELEASE_TEST_MARKER, strlen(RELEASE_TEST_MARKER));
+    return data;
+}
+
+static fmap_t *release_test_snapshot(const unsigned char *data)
+{
+    int fd;
+    char *name = NULL;
+    cl_error_t status;
+    fmap_t *map;
+
+    ck_assert_int_eq(cli_gentempfd(tmpdir, &name, &fd), CL_SUCCESS);
+    ck_assert_uint_eq(cli_writen(fd, data, RELEASE_TEST_SIZE), RELEASE_TEST_SIZE);
+    map = fmap_snapshot(fd, RELEASE_TEST_SIZE, tmpdir, NULL, NULL, 0, 0, &status);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(map);
+    close(fd);
+    cli_unlink(name);
+    free(name);
+    return map;
+}
+
+static struct cl_engine *release_test_engine(void)
+{
+    static const char signature[] =
+        "ReleaseReread;Engine:81-255,Target:0;0&1;72656c656173652d74726967676572;0/PCRE-ONLY-[0-9]{6}/\n";
+    struct cl_engine *engine;
+    unsigned int signatures = 0;
+    char path[1024];
+    FILE *database;
+
+    ck_assert_int_eq(cl_init(CL_INIT_DEFAULT), CL_SUCCESS);
+    snprintf(path, sizeof(path), "%s/release-reread.ldb", tmpdir);
+    database = fopen(path, "w");
+    ck_assert_ptr_nonnull(database);
+    ck_assert_int_ge(fputs(signature, database), 0);
+    ck_assert_int_eq(fclose(database), 0);
+    engine = cl_engine_new();
+    ck_assert_ptr_nonnull(engine);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_LARGE_FILES, 1), CL_SUCCESS);
+    ck_assert_int_eq(cl_load(path, engine, &signatures, CL_DB_STDOPT), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_compile(engine), CL_SUCCESS);
+    cli_unlink(path);
+    return engine;
+}
+
+static cl_error_t release_test_scan(fmap_t *map, struct cl_engine *engine, const char **virname)
+{
+    struct cl_scan_options options;
+    cl_verdict_t verdict;
+    uint64_t scanned;
+
+    memset(&options, 0, sizeof(options));
+    options.parse = ~0u;
+    return cl_scanmap_ex(map, NULL, &verdict, virname, &scanned, engine, &options,
+                         NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+static void release_and_compare(fmap_t *map, const unsigned char *data, size_t at, size_t length)
+{
+    size_t page = (size_t)cli_getpagesize(), before = map->own_release_stats.successes;
+    size_t bytes = map->own_release_stats.bytes;
+    size_t begin = (at + page - 1) / page * page, end = (at + length) / page * page;
+
+    fmap_release_snapshot_pages(map, at, length);
+    ck_assert_uint_eq(map->own_release_stats.failures, 0);
+    ck_assert_uint_eq(map->own_release_stats.successes, before + 1);
+    ck_assert_uint_eq(map->own_release_stats.bytes, bytes + (end - begin));
+    /* The whole map, so the released range and both sides of its edges. */
+    ck_assert_int_eq(memcmp(fmap_need_off_once(map, 0, map->len), data, map->len), 0);
+}
+
+START_TEST(test_snapshot_release_rereads_original_bytes)
+{
+    unsigned char *data      = release_test_data();
+    struct cl_engine *engine = release_test_engine();
+    unsigned char expected_hash[32];
+    char expected_hex[2 * sizeof(expected_hash) + 1], *actual_hex = NULL;
+    unsigned int hash_length = 0, i;
+    const char *virname      = NULL;
+    fmap_t *map              = release_test_snapshot(data);
+    size_t page              = (size_t)cli_getpagesize();
+
+    ck_assert_int_eq(memcmp(fmap_need_off_once(map, 0, map->len), data, map->len), 0);
+    release_and_compare(map, data, 0, RELEASE_TEST_SIZE);
+    release_and_compare(map, data, 1, RELEASE_TEST_SIZE - 2);
+    release_and_compare(map, data, 3 * page - 1, 5 * page + 2);
+
+    /* A later full pass over released pages: hash, then a PCRE. */
+    release_and_compare(map, data, 0, RELEASE_TEST_SIZE);
+    fmap_release_snapshot_pages(map, 0, RELEASE_TEST_SIZE);
+    ck_assert_ptr_nonnull(cl_hash_data("sha2-256", data, RELEASE_TEST_SIZE, expected_hash, &hash_length));
+    for (i = 0; i < sizeof(expected_hash); i++)
+        snprintf(expected_hex + 2 * i, 3, "%02x", expected_hash[i]);
+    ck_assert_int_eq(cl_fmap_get_hash(map, "sha2-256", &actual_hex), CL_SUCCESS);
+    ck_assert_str_eq(actual_hex, expected_hex);
+    free(actual_hex);
+
+    fmap_release_snapshot_pages(map, 0, RELEASE_TEST_SIZE);
+    ck_assert_int_eq(release_test_scan(map, engine, &virname), CL_VIRUS);
+    ck_assert_str_eq(virname, "ReleaseReread.UNOFFICIAL");
+    ck_assert_uint_eq(map->own_release_stats.failures, 0);
+
+    fmap_free(map);
+    cl_engine_free(engine);
+    free(data);
+}
+END_TEST
+
+START_TEST(test_snapshot_release_failure_is_counted_and_harmless)
+{
+    unsigned char *data      = release_test_data();
+    struct cl_engine *engine = release_test_engine();
+    int matching;
+
+    for (matching = 1; matching >= 0; matching--) {
+        const char *virname = NULL;
+        fmap_t *map;
+
+        if (!matching)
+            data[1024 * 1024] ^= 1; /* The PCRE no longer matches. */
+        map                   = release_test_snapshot(data);
+        failing_release_calls = 0;
+        fmap_set_release_advice_for_test(failing_release_advice);
+        ck_assert_int_eq(release_test_scan(map, engine, &virname), matching ? CL_VIRUS : CL_SUCCESS);
+        fmap_set_release_advice_for_test(NULL);
+        if (matching)
+            ck_assert_str_eq(virname, "ReleaseReread.UNOFFICIAL");
+
+        ck_assert_int_gt(failing_release_calls, 0);
+        ck_assert_uint_eq(map->own_release_stats.attempts, failing_release_calls);
+        ck_assert_uint_eq(map->own_release_stats.failures, failing_release_calls);
+        ck_assert_uint_eq(map->own_release_stats.successes, 0);
+        ck_assert_uint_eq(map->own_release_stats.bytes, 0);
+        ck_assert_int_eq(map->own_release_stats.last_errno, EPERM);
+        ck_assert_int_eq(memcmp(fmap_need_off_once(map, 0, map->len), data, map->len), 0);
+        fmap_free(map);
+    }
+    cl_engine_free(engine);
+    free(data);
+}
+END_TEST
+#endif
+
+/* The release tests that registration below actually added. */
+#define RELEASE_TEST_DATA 1u
+#define RELEASE_TEST_REREAD 2u
+#define RELEASE_TEST_FAILURE 4u
+#define RELEASE_TEST_RESIDENCY 8u
+static unsigned int registered_release_tests;
+#define ADD_RELEASE_TEST(testcase, test, flag) \
+    do {                                       \
+        tcase_add_test(testcase, test);        \
+        registered_release_tests |= (flag);    \
+    } while (0)
+
+/* These two tests are always built and registered. */
+START_TEST(test_page_release_is_compiled_in)
+{
+#if defined(__linux__) || defined(__APPLE__)
+    ck_assert_msg(fmap_release_compiled(), "page release is compiled out of libclamav");
+#else
+    printf("SKIP: page release is only intended on Linux and macOS\n");
+#endif
+}
+END_TEST
+
+START_TEST(test_page_release_tests_are_registered)
+{
+    unsigned int required = 0;
+
+#if defined(__linux__) || defined(__APPLE__)
+    required = RELEASE_TEST_DATA | RELEASE_TEST_REREAD | RELEASE_TEST_FAILURE;
+#endif
+#if defined(__linux__)
+    required |= RELEASE_TEST_RESIDENCY;
+#endif
+    if (!required)
+        printf("SKIP: page release tests are only required on Linux and macOS\n");
+    ck_assert_msg((registered_release_tests & required) == required,
+                  "page release tests missing: registered 0x%x, required 0x%x",
+                  registered_release_tests, required);
+}
+END_TEST
 
 START_TEST(test_fmap_duplicate)
 {
@@ -1722,6 +1937,7 @@ static Suite *test_cl_suite(void)
     Suite *s           = suite_create("cl_suite");
     TCase *tc_cl       = tcase_create("cl_api");
     TCase *tc_cl_scan  = tcase_create("cl_scan_api");
+    TCase *tc_release  = tcase_create("page_release");
     char *user_timeout = NULL;
     int expect         = expected_testfiles;
     suite_add_tcase(s, tc_cl);
@@ -1774,12 +1990,19 @@ static Suite *test_cl_suite(void)
     tcase_add_loop_test(tc_cl_scan, test_cl_scanmap_callback_mem_allscan, 0, expect);
 #endif
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate, 0, expect);
-#if defined(C_LINUX) || defined(C_DARWIN)
-    tcase_add_test(tc_cl, test_snapshot_release_preserves_data);
+    suite_add_tcase(s, tc_release);
+    tcase_add_checked_fixture(tc_release, cl_setup, cl_teardown);
+    tcase_add_test(tc_release, test_page_release_is_compiled_in);
+    tcase_add_test(tc_release, test_page_release_tests_are_registered);
+#if defined(__linux__) || defined(__APPLE__)
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_preserves_data, RELEASE_TEST_DATA);
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_rereads_original_bytes, RELEASE_TEST_REREAD);
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_failure_is_counted_and_harmless, RELEASE_TEST_FAILURE);
 #endif
-#if defined(C_LINUX)
-    tcase_add_test(tc_cl, test_snapshot_release_reduces_residency);
+#if defined(__linux__)
+    ADD_RELEASE_TEST(tc_release, test_snapshot_release_reduces_residency, RELEASE_TEST_RESIDENCY);
 #endif
+    tcase_set_timeout(tc_release, 120);
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate_out_of_bounds, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_fmap_assorted_api, 0, expect);
 
