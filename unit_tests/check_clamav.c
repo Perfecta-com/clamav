@@ -1090,7 +1090,8 @@ START_TEST(test_snapshot_release_preserves_data)
     cl_error_t status;
     size_t page = (size_t)cli_getpagesize(), size = 4 * page, i;
     unsigned char *data = malloc(size);
-    unsigned char expected_hash[32], *actual_hash = NULL;
+    unsigned char expected_hash[32];
+    char expected_hex[2 * sizeof(expected_hash) + 1], *actual_hex = NULL;
     unsigned int hash_length = 0;
     fmap_t *map, *nested, *memory;
 
@@ -1123,18 +1124,21 @@ START_TEST(test_snapshot_release_preserves_data)
     ck_assert_int_eq(memcmp(fmap_need_off_once(map, 0, size), data, size), 0);
     ck_assert_ptr_nonnull(cl_hash_data("sha256", data, size, expected_hash, &hash_length));
     ck_assert_uint_eq(hash_length, sizeof(expected_hash));
-    ck_assert_int_eq(fmap_get_hash(map, &actual_hash, CLI_HASH_SHA2_256), CL_SUCCESS);
-    ck_assert_ptr_nonnull(actual_hash);
-    ck_assert_int_eq(memcmp(actual_hash, expected_hash, sizeof(expected_hash)), 0);
+    for (i = 0; i < sizeof(expected_hash); i++)
+        snprintf(expected_hex + 2 * i, 3, "%02x", expected_hash[i]);
+    ck_assert_int_eq(cl_fmap_get_hash(map, "sha2-256", &actual_hex), CL_SUCCESS);
+    ck_assert_ptr_nonnull(actual_hex);
+    ck_assert_str_eq(actual_hex, expected_hex);
+    free(actual_hex);
     fmap_free(map);
 
     /* Ordinary caller-owned memory must never be discarded. */
-    memory = fmap_open_memory(data, size, NULL);
+    memory = cl_fmap_open_memory(data, size);
     ck_assert_ptr_nonnull(memory);
     fmap_release_snapshot_pages(memory, 0, size);
     for (i = 0; i < size; i++)
         ck_assert_uint_eq(data[i], i % 251);
-    fmap_free(memory);
+    cl_fmap_close(memory);
     free(data);
 }
 END_TEST
