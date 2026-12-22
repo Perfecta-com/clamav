@@ -1095,6 +1095,9 @@ START_TEST(test_snapshot_release_preserves_data)
     unsigned int hash_length = 0;
     fmap_t *map, *nested, *memory;
 
+#if !HAVE_MADVISE || !defined(MADV_DONTNEED)
+    ck_abort_msg("fmap_release_snapshot_pages is compiled out: madvise was not detected");
+#endif
     ck_assert_ptr_nonnull(data);
     for (i = 0; i < size; i++)
         data[i] = (unsigned char)(i % 251);
@@ -1144,7 +1147,7 @@ START_TEST(test_snapshot_release_preserves_data)
 END_TEST
 #endif
 
-#if defined(C_LINUX) && HAVE_MADVISE && defined(MADV_DONTNEED)
+#if defined(C_LINUX)
 static size_t snapshot_resident_bytes(void)
 {
     unsigned long total, resident;
@@ -1774,7 +1777,7 @@ static Suite *test_cl_suite(void)
 #if defined(C_LINUX) || defined(C_DARWIN)
     tcase_add_test(tc_cl, test_snapshot_release_preserves_data);
 #endif
-#if defined(C_LINUX) && HAVE_MADVISE && defined(MADV_DONTNEED)
+#if defined(C_LINUX)
     tcase_add_test(tc_cl, test_snapshot_release_reduces_residency);
 #endif
     tcase_add_loop_test(tc_cl_scan, test_fmap_duplicate_out_of_bounds, 0, expect);
