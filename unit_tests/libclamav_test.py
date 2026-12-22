@@ -38,6 +38,11 @@ class TC(testcase.TestCase):
     def test_libclamav_00_unit_test(self):
         self.step_name('libclamav unit tests')
 
+        # Check's filter variables would leave out the guard tests (an empty
+        # value filters too), so remove them for this complete run.
+        for name in ('CK_RUN_SUITE', 'CK_RUN_CASE', 'CK_INCLUDE_TAGS', 'CK_EXCLUDE_TAGS'):
+            os.environ.pop(name, None)
+
         # If no valgrind, valgrind nad valgrind args are empty strings
         command = '{valgrind} {valgrind_args} {check_clamav}'.format(
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, check_clamav=TC.check_clamav
