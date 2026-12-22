@@ -1334,8 +1334,10 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         }
 
         bytes = MIN(ctx->fmap->len - offset, SCANBUFF);
-        if (!(buff = fmap_need_off_once(ctx->fmap, offset, bytes)))
-            break;
+        if (!(buff = fmap_need_off_once(ctx->fmap, offset, bytes))) {
+            ret = CL_EREAD;
+            goto done;
+        }
         /* Match across the overlap, but count and hash each byte only once. */
         const uint32_t overlap   = offset ? maxpatlen : 0;
         const uint32_t new_bytes = bytes > overlap ? bytes - overlap : 0;
@@ -1349,7 +1351,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
                               &info, ftype, ftoffset, acmode, PCRE_SCAN_FMAP, acres, ctx->fmap,
                               bm_offsets_table_initialized ? &bm_offsets_table : NULL,
                               &target_pcre_offsets_table, ctx);
-            if (ret == CL_VIRUS || ret == CL_EMEM) {
+            if (ret != CL_SUCCESS && (ret < CL_TYPENO || !(acmode & AC_SCAN_FT))) {
                 goto done;
             }
         }
@@ -1361,7 +1363,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
                               &info, ftype, ftoffset, acmode, PCRE_SCAN_FMAP, acres, ctx->fmap,
                               NULL,
                               &generic_pcre_offsets_table, ctx);
-            if (ret == CL_VIRUS || ret == CL_EMEM) {
+            if (ret != CL_SUCCESS && (ret < CL_TYPENO || !(acmode & AC_SCAN_FT))) {
                 goto done;
             } else if ((acmode & AC_SCAN_FT) && ((cli_file_t)ret >= CL_TYPENO)) {
                 if (ret > type)
@@ -1458,6 +1460,8 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
     if (NULL != target_ac_root) {
         if (ret != CL_VIRUS) {
             ret = cli_exp_eval(ctx, target_ac_root, &target_ac_data, &info);
+            if (ret != CL_SUCCESS)
+                goto done;
         }
     }
 

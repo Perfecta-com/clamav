@@ -845,6 +845,44 @@ START_TEST(test_hash_matcher_exact_size_does_not_narrow_file_length)
 }
 END_TEST
 
+static const void *matcher_unreadable_map(fmap_t *map, size_t at, size_t length, int lock)
+{
+    (void)map;
+    (void)at;
+    (void)length;
+    (void)lock;
+    return NULL;
+}
+
+START_TEST(test_fmap_matcher_preserves_coverage_errors)
+{
+    static const unsigned char buffer[] = "A harmless scan control with a regex";
+    struct cli_matcher *root = ctx.engine->root[0];
+    cl_fmap_t *map = cl_fmap_open_memory(buffer, sizeof(buffer));
+    uint64_t scanned = 0;
+
+    ck_assert_ptr_nonnull(map);
+    root->ac_only = 1;
+    ck_assert_int_eq(cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Test.Coverage", "6162636465666768", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(readdb_parse_ldb_subsignature(root, "Test.RegexCoverage", PCRE_BYPASS "/control/", "*", NULL, 0, 0, 0, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cli_ac_buildtrie(root), CL_SUCCESS);
+    ck_assert_int_eq(cli_pcre_build(root, CLI_DEFAULT_PCRE_MATCH_LIMIT, CLI_DEFAULT_PCRE_RECMATCH_LIMIT, NULL), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num((struct cl_engine *)ctx.engine, CL_ENGINE_PCRE_MAX_FILESIZE, 1), CL_SUCCESS);
+
+    ctx.fmap = map;
+    ctx.recursion_stack[ctx.recursion_level].fmap = map;
+    ctx.scanned = &scanned;
+    ck_assert_int_eq(cli_scan_fmap(&ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL), CL_EMAXSIZE);
+
+    map->need = matcher_unreadable_map;
+    ck_assert_int_eq(cli_scan_fmap(&ctx, CL_TYPE_ANY, false, NULL, AC_SCAN_VIR, NULL), CL_EREAD);
+    cl_fmap_close(map);
+    ctx.fmap = &thefmap;
+    ctx.recursion_stack[ctx.recursion_level].fmap = &thefmap;
+}
+END_TEST
+
 START_TEST(test_fmap_matcher_counts_overlap_once)
 {
     struct cli_matcher *root = ctx.engine->root[0];
@@ -892,6 +930,7 @@ Suite *test_matchers_suite(void)
     tcase_add_checked_fixture(tc_matchers, setup, teardown);
     tcase_add_test(tc_matchers, test_hash_matcher_exact_size_does_not_narrow_file_length);
     tcase_add_test(tc_matchers, test_fmap_matcher_counts_overlap_once);
+    tcase_add_test(tc_matchers, test_fmap_matcher_preserves_coverage_errors);
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
     tcase_add_test(tc_matchers, test_engine_settings_preserve_certificate_directory);
